@@ -1,0 +1,955 @@
+import {
+  BoundingSphere,
+  Cartesian2,
+  Cartesian3,
+  Cartographic,
+  CesiumTerrainProvider,
+  Cesium3DTileset,
+  ClippingPolygon,
+  ClippingPolygonCollection,
+  CustomShader,
+  Color,
+  ConstantPositionProperty,
+  ConstantProperty,
+  Entity,
+  Credit,
+  Ellipsoid,
+  HeadingPitchRange,
+  HeightReference,
+  ImageryLayer,
+  JulianDate,
+  Math as CesiumMath,
+  Rectangle,
+  sampleTerrainMostDetailed,
+  type TerrainProvider,
+  ScreenSpaceEventHandler,
+  ScreenSpaceEventType,
+  ShadowMode,
+  SunLight,
+  DirectionalLight,
+  Matrix4,
+  Transforms,
+  UrlTemplateImageryProvider,
+  Viewer,
+  WebMercatorTilingScheme,
+  Material,
+} from 'cesium'
+import { LiftLayer } from './LiftLayer'
+import { RouteLayer } from './RouteLayer'
+import type { Route } from '../routes/model'
+import type { LiftInfo } from './lifts'
+import { measurePoint, slopeClass, type PointMeasure } from './slope'
+import { aspectFabric } from './aspectMaterial'
+import { TerrainShading } from './terrainMaterial'
+import { criticalFabric } from './criticalMaterial'
+import { ConditionsLayer } from './ConditionsLayer'
+import { LabelLayer } from './LabelLayer'
+import { createBuildingShader, createDetailedBuildingShader } from './buildingShader'
+import { createTreeShader } from './treeShader'
+import { SURROUND_NAVY, SURROUND_RECT, surroundVeil } from './surround'
+import type { RegionBulletin } from '../conditions/bulletin'
+import { CAMERA_MARGIN, CAMERA_MAX_HEIGHT, HOME_VIEW, REGION, type Place } from '../config/region'
+
+
+const TERRAIN_URL = 'https://3d.geo.admin.ch/ch.swisstopo.terrain.3d/v1/'
+const QUALITY: Record<Quality, { msaa: number; terrain: number; buildings: number; trees: number; liftRange: number; liveTerrain: number; shadowSize: number; softShadows: boolean }> = {
+  // trees: screen-space error of the tree tiles; 16 shows them within ~1.5 km, 44 within ~500 m.
+  high: { msaa: 4, terrain: 1.5, buildings: 8, trees: 16, liftRange: 1, liveTerrain: 2000, shadowSize: 4096, softShadows: true },
+  low: { msaa: 1, terrain: 2.5, buildings: 16, trees: 44, liftRange: 0.5, liveTerrain: 0, shadowSize: 2048, softShadows: false },
+}
+
+const BUILDINGS_URL = 'https://3d.geo.admin.ch/ch.swisstopo.swissbuildings3d.3d/v1/tileset.json'
+/** Our own detailed buildings (scripts/buildings/build-tiles.mjs, swissBUILDINGS3D 3.0) inside the app region. */
+const DETAILED_BUILDINGS_URL = import.meta.env.BASE_URL + 'tiles/buildings/tileset.json'
+/**
+ * The app region's corners (its LV95 box, lon/lat): our detailed buildings cover exactly this,
+ * so swisstopo's buildings are clipped away inside it and kept only in the surroundings.
+ */
+const DETAILED_BUILDINGS_AREA = [7.751181, 46.482887, 8.154866, 46.48106, 8.15833, 46.74192, 7.752692, 46.743756]
+const wmts = (layer: string, ext: 'jpeg' | 'png') =>
+  `https://wmts.geo.admin.ch/1.0.0/${layer}/default/current/3857/{z}/{x}/{y}.${ext}`
+
+// Extent of swisstopo's tiles (Switzerland plus a margin), so no requests go out for the rest of the globe.
+const SWISS_EXTENT = Rectangle.fromDegrees(5.6, 45.6, 10.7, 47.9)
+
+export type Quality = 'low' | 'high'
+
+/** Low for phones and small machines, High otherwise; the user's choice is remembered. */
+export function initialQuality(): Quality {
+  const saved = localStorage.getItem('firn.quality')
+  if (saved === 'low' || saved === 'high') return saved
+  const nav = navigator as Navigator & { deviceMemory?: number }
+  const small = matchMedia('(pointer: coarse)').matches || (navigator.hardwareConcurrency ?? 8) <= 4 || (nav.deviceMemory ?? 8) <= 4
+  return small ? 'low' : 'high'
+}
+
+export type BaseMap = 'relief' | 'aerial' | 'winter' | 'summer'
+export type Season = 'winter' | 'summer'
+
+// Our own relief map tiles (scripts/relief/tiles.mjs, RES=0.5), z8–17 over the app region.
+// The extent follows the z17 tile edges, so no finest tile is requested that was never rendered.
+const RELIEF_MAX_Z = 17
+function reliefExtent() {
+  const n = 2 ** RELIEF_MAX_Z
+  const x0 = Math.floor(((REGION.west + 180) / 360) * n)
+  const x1 = Math.floor(((REGION.east + 180) / 360) * n) + 1
+  const y = (lat: number) => {
+    const r = (lat * Math.PI) / 180
+    return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n
+  }
+  const y0 = Math.floor(y(REGION.north))
+  const y1 = Math.floor(y(REGION.south)) + 1
+  const lat = (t: number) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * t) / n))) * 180) / Math.PI
+  return Rectangle.fromDegrees((x0 / n) * 360 - 180, lat(y1), (x1 / n) * 360 - 180, lat(y0))
+}
+
+function reliefLayer(season: Season) {
+  return new UrlTemplateImageryProvider({
+    url: `${import.meta.env.BASE_URL}tiles/relief-${season}/{z}/{x}/{y}.webp`,
+    tilingScheme: new WebMercatorTilingScheme(),
+    rectangle: reliefExtent(),
+    minimumLevel: 8,
+    maximumLevel: RELIEF_MAX_Z,
+    credit: SWISSTOPO_CREDIT,
+  })
+}
+
+/**
+ * The sharp village level (scripts/relief/village.mjs): z18–19 tiles over built-up areas only. The
+ * tiles that exist are listed in /data/village-tiles.json; for any other tile the layer returns a
+ * transparent image, so the relief below shows through without a failed request.
+ */
+const VILLAGE_MIN_Z = 18
+const VILLAGE_MAX_Z = 19
+let villageTiles: Set<string> | undefined
+let villageTilesLoading: Promise<void> | undefined
+function villageLayer(season: Season) {
+  villageTilesLoading ??= fetch(import.meta.env.BASE_URL + 'data/village-tiles.json')
+    .then((r) => r.json() as Promise<Record<string, [number, number][]>>)
+    .then((j) => {
+      villageTiles = new Set(Object.entries(j).flatMap(([z, list]) => list.map(([x, y]) => `${z}/${x}/${y}`)))
+    })
+    .catch(() => {
+      villageTiles = new Set()
+    })
+  const provider = new UrlTemplateImageryProvider({
+    url: `${import.meta.env.BASE_URL}tiles/village-${season}/{z}/{x}/{y}.webp`,
+    tilingScheme: new WebMercatorTilingScheme(),
+    rectangle: reliefExtent(),
+    // A low minimum: with 18, Cesium would build millions of placeholder tiles for coarse views.
+    minimumLevel: 12,
+    maximumLevel: VILLAGE_MAX_Z,
+    credit: SWISSTOPO_CREDIT,
+  })
+  const blank = document.createElement('canvas')
+  blank.width = blank.height = 1
+  const request = provider.requestImage.bind(provider)
+  // Returning undefined means "busy, ask again later" to Cesium: used until the list has loaded,
+  // and passed on when the browser's request queue is full.
+  provider.requestImage = (x, y, level, req) => {
+    if (level < VILLAGE_MIN_Z) return Promise.resolve(blank)
+    if (!villageTiles) return undefined
+    return villageTiles.has(`${level}/${x}/${y}`) ? request(x, y, level, req) : Promise.resolve(blank)
+  }
+  return provider
+}
+
+export interface PointerInfo {
+  lat: number
+  lon: number
+  /** Metres above sea level (LN02). */
+  elevation: number
+}
+
+export interface CameraInfo {
+  headingDeg: number
+  pitchDeg: number
+  altitude: number
+}
+
+const SWISSTOPO_CREDIT = new Credit('© swisstopo', true)
+
+function swissLayer(url: string, maximumLevel: number) {
+  return new UrlTemplateImageryProvider({
+    url,
+    tilingScheme: new WebMercatorTilingScheme(),
+    rectangle: SWISS_EXTENT,
+    minimumLevel: 6,
+    maximumLevel,
+    credit: SWISSTOPO_CREDIT,
+  })
+}
+
+export class MapEngine {
+  readonly viewer: Viewer
+  private baseLayers: Record<Exclude<BaseMap, 'relief'>, ImageryLayer>
+  private relief: Record<Season, ImageryLayer>
+  private village: Record<Season, ImageryLayer>
+  /** Hillshade around the relief map, under a navy veil that deepens with distance. */
+  private reliefSurround: ImageryLayer
+  private reliefVeil: ImageryLayer
+  private base: BaseMap = 'relief'
+  private season: Season = 'winter'
+  private sunOn = false
+  private topoOverlay: ImageryLayer
+  private slopeOverlay: ImageryLayer
+  private pointMarker?: Entity
+  private measureSeq = 0
+  private readonly labels: LabelLayer
+  private buildings?: Cesium3DTileset
+  private detailedBuildings?: Cesium3DTileset
+  private detailedShaders = new Map<string, CustomShader>()
+  private buildingsOn = true
+  private trees?: Cesium3DTileset
+  private readonly treeShader = createTreeShader(true)
+  private treesOn = true
+  private terrainShade = new TerrainShading()
+  private cliffsOn = true
+  private cliffUniforms?: Record<string, unknown>
+  private globeSerial = 0
+  private quality: Quality = initialQuality()
+  private buildingShaders = new Map<string, CustomShader>()
+  private handler: ScreenSpaceEventHandler
+  private destroyed = false
+
+  onPointer?: (info: PointerInfo | null) => void
+  /** Lift under the mouse, with its screen position for a tooltip. */
+  onLiftHover?: (hover: { lift: LiftInfo; x: number; y: number } | null) => void
+  onLiftSelect?: (lift: LiftInfo | null) => void
+  /** A measured point (null when cleared); `pending` while the terrain is being sampled. */
+  onPointSelect?: (point: (PointMeasure & { pending?: boolean }) | null) => void
+  onLiftsLoaded?: (count: number) => void
+  readonly lifts: LiftLayer
+  readonly routes: RouteLayer
+  readonly conditions: ConditionsLayer
+  // Terrain colouring on the globe: the critical-slopes view wins over the aspect view.
+  private aspectMin: number | null = null
+  private critical: RegionBulletin[] | null = null
+  /** swisstopo terrain, once loaded (sampling before that would read the flat globe). */
+  readonly terrainReady: Promise<TerrainProvider>
+  /** Route line under the mouse (outside editing). */
+  onRouteHover?: (hover: { route: Route; x: number; y: number } | null) => void
+  onRouteClick?: (route: Route) => void
+  private hoveredLift: string | null = null
+  private selectedLift: string | null = null
+  onCamera?: (info: CameraInfo) => void
+
+  constructor(container: HTMLElement) {
+    this.viewer = new Viewer(container, {
+      showRenderLoopErrors: false,
+      baseLayer: false,
+      animation: false,
+      timeline: false,
+      baseLayerPicker: false,
+      geocoder: false,
+      homeButton: false,
+      sceneModePicker: false,
+      navigationHelpButton: false,
+      fullscreenButton: false,
+      infoBox: false,
+      selectionIndicator: false,
+      shouldAnimate: false,
+      msaaSamples: 4,
+    })
+
+    const { scene } = this.viewer
+    const globe = scene.globe
+
+    // Look: dark globe outside Switzerland, lighting from the sun, soft haze.
+    globe.baseColor = Color.fromCssColorString(SURROUND_NAVY)
+    globe.enableLighting = true
+    // A little brighter than Cesium's default sun so winter-morning light stays readable.
+    scene.light = this.sunLight
+    // Ambient floor for slopes facing away from the sun, so shaded valleys keep detail.
+    globe.vertexShadowDarkness = 0.5
+    globe.lambertDiffuseMultiplier = 0.8
+    globe.dynamicAtmosphereLighting = true
+    globe.dynamicAtmosphereLightingFromSun = true
+    globe.depthTestAgainstTerrain = true
+    globe.maximumScreenSpaceError = 1.5 // sharper terrain than the default 2
+    globe.tileCacheSize = 1000 // keep more terrain in memory: less reloading when panning back
+    globe.loadingDescendantLimit = 40
+    globe.preloadSiblings = true
+    scene.fog.enabled = true
+    scene.fog.density = 1.2e-4
+    scene.highDynamicRange = false
+    if (scene.skyAtmosphere) scene.skyAtmosphere.show = true
+    scene.backgroundColor = Color.fromCssColorString(SURROUND_NAVY)
+
+    // Shadows from the terrain itself (mountains cast shade on the slopes).
+    this.viewer.shadows = true
+    this.viewer.terrainShadows = ShadowMode.ENABLED
+    const sm = this.viewer.shadowMap
+    sm.softShadows = true
+    sm.size = 4096
+    sm.maximumDistance = 25_000
+    sm.darkness = 0.62
+
+    // Imagery: our relief map (default), aerial photos, winter map, summer map, plus a topo
+    // overlay for the aerial view.
+    const layers = this.viewer.imageryLayers
+    this.reliefSurround = layers.addImageryProvider(
+      new UrlTemplateImageryProvider({
+        url: wmts('ch.swisstopo.swissalti3d-reliefschattierung', 'png'),
+        tilingScheme: new WebMercatorTilingScheme(),
+        rectangle: SURROUND_RECT,
+        minimumLevel: 6,
+        maximumLevel: 16,
+        credit: SWISSTOPO_CREDIT,
+      }),
+    )
+    this.reliefSurround.brightness = 0.62
+    this.reliefSurround.contrast = 1.15
+    this.reliefVeil = layers.addImageryProvider(surroundVeil())
+    this.relief = {
+      winter: layers.addImageryProvider(reliefLayer('winter')),
+      summer: layers.addImageryProvider(reliefLayer('summer')),
+    }
+    // Only attached to fine terrain tiles: coarser views never touch this layer.
+    const addVillage = (season: Season) => {
+      const layer = new ImageryLayer(villageLayer(season), { minimumTerrainLevel: 15 })
+      layers.add(layer)
+      return layer
+    }
+    this.village = { winter: addVillage('winter'), summer: addVillage('summer') }
+    this.baseLayers = {
+      aerial: layers.addImageryProvider(swissLayer(wmts('ch.swisstopo.swissimage', 'jpeg'), 20)),
+      winter: layers.addImageryProvider(swissLayer(wmts('ch.swisstopo.pixelkarte-farbe-winter', 'jpeg'), 19)),
+      summer: layers.addImageryProvider(swissLayer(wmts('ch.swisstopo.pixelkarte-farbe', 'jpeg'), 19)),
+    }
+    this.topoOverlay = layers.addImageryProvider(swissLayer(wmts('ch.swisstopo.pixelkarte-farbe-winter', 'jpeg'), 19))
+    this.topoOverlay.alpha = 0
+    this.topoOverlay.show = false
+    // SLF / swisstopo slope classes over 30°, on top of whichever base map is shown.
+    this.slopeOverlay = layers.addImageryProvider(
+      swissLayer(wmts('ch.swisstopo.hangneigung-ueber_30', 'png'), 17),
+    )
+    this.slopeOverlay.alpha = 0.65
+    this.slopeOverlay.show = false
+    this.setBaseMap('relief')
+    this.setShadows(false)
+
+    // Camera behaviour.
+    const ctrl = scene.screenSpaceCameraController
+    ctrl.minimumZoomDistance = 40
+    ctrl.maximumZoomDistance = CAMERA_MAX_HEIGHT
+    ctrl.enableCollisionDetection = true
+    scene.preRender.addEventListener(this.keepCameraInRegion)
+    scene.preRender.addEventListener(this.syncCliffs)
+    this.viewer.camera.percentageChanged = 0.001
+    this.viewer.camera.changed.addEventListener(this.emitCamera)
+
+    // Hide Cesium's own credit box; we show our own attribution.
+    ;(this.viewer.cesiumWidget.creditContainer as HTMLElement).style.display = 'none'
+
+    this.handler = new ScreenSpaceEventHandler(scene.canvas)
+    this.handler.setInputAction(this.handleMouseMove, ScreenSpaceEventType.MOUSE_MOVE)
+    this.handler.setInputAction(this.handleClick, ScreenSpaceEventType.LEFT_CLICK)
+
+    this.lifts = new LiftLayer(this.viewer)
+    this.routes = new RouteLayer(this.viewer)
+
+    // A failed tile or worker download can stop Cesium's render loop; restart it instead of freezing.
+    let restarts = 0
+    this.viewer.scene.renderError.addEventListener((_scene, err) => {
+      console.warn('Render error, restarting', err)
+      if (restarts++ < 5) setTimeout(() => !this.destroyed && (this.viewer.useDefaultRenderLoop = true), 1000)
+    })
+    this.conditions = new ConditionsLayer(this.viewer)
+    this.handler.setInputAction(this.handleDown, ScreenSpaceEventType.LEFT_DOWN)
+    this.handler.setInputAction(this.handleUp, ScreenSpaceEventType.LEFT_UP)
+    this.handler.setInputAction(this.handleRightClick, ScreenSpaceEventType.RIGHT_CLICK)
+
+    this.labels = new LabelLayer(this.viewer)
+    this.setQuality(this.quality)
+    this.setSunTime(defaultSunTime())
+    this.goHome(0)
+    this.terrainReady = CesiumTerrainProvider.fromUrl(TERRAIN_URL, {
+      requestVertexNormals: true,
+      credit: SWISSTOPO_CREDIT,
+    })
+    void this.loadTerrain()
+    void this.loadBuildings()
+    void this.loadTrees()
+  }
+
+  private async loadTerrain() {
+    const terrain = await this.terrainReady
+    if (this.destroyed) return
+    this.viewer.terrainProvider = terrain
+    this.labels.load(terrain).catch((err) => console.warn('Map names unavailable', err))
+    try {
+      await this.lifts.load(terrain)
+      if (!this.destroyed) this.onLiftsLoaded?.(this.lifts.count)
+    } catch (err) {
+      console.warn('Lifts unavailable', err)
+    }
+  }
+
+  private async loadBuildings() {
+    try {
+      const tileset = await Cesium3DTileset.fromUrl(BUILDINGS_URL, {
+        maximumScreenSpaceError: 8,
+        // Only the surroundings show these (the region is clipped away), but the shadow pass
+        // ignores the clipping and drew all of them: casting cost ~40 ms a frame in real sun.
+        shadows: ShadowMode.RECEIVE_ONLY,
+      })
+      if (this.destroyed) return
+      tileset.maximumScreenSpaceError = QUALITY[this.quality].buildings
+      this.buildings = tileset
+      this.applyBuildingLook()
+      this.viewer.scene.primitives.add(tileset)
+    } catch (err) {
+      console.warn('3D buildings unavailable', err)
+    }
+    try {
+      const detailed = await Cesium3DTileset.fromUrl(DETAILED_BUILDINGS_URL, {
+        maximumScreenSpaceError: 8,
+        shadows: ShadowMode.ENABLED,
+      })
+      if (this.destroyed) return
+      detailed.maximumScreenSpaceError = QUALITY[this.quality].buildings
+      detailed.show = this.buildingsOn
+      this.detailedBuildings = detailed
+      this.viewer.scene.primitives.add(detailed)
+      // Only now hide swisstopo's buildings inside the region, so there is never a gap.
+      if (this.buildings)
+        this.buildings.clippingPolygons = new ClippingPolygonCollection({
+          polygons: [new ClippingPolygon({ positions: Cartesian3.fromDegreesArray(DETAILED_BUILDINGS_AREA) })],
+        })
+      this.applyBuildingLook()
+    } catch (err) {
+      console.warn('Detailed buildings unavailable, keeping swisstopo buildings', err)
+    }
+  }
+
+
+  // --- Public controls -----------------------------------------------------
+
+  setBaseMap(base: BaseMap) {
+    this.base = base
+    for (const [key, layer] of Object.entries(this.baseLayers)) layer.show = key === base
+    this.reliefSurround.show = base === 'relief'
+    this.reliefVeil.show = base === 'relief'
+    for (const [key, layer] of Object.entries(this.relief)) layer.show = base === 'relief' && key === this.season
+    for (const [key, layer] of Object.entries(this.village)) layer.show = base === 'relief' && key === this.season
+    this.topoOverlay.show = base === 'aerial' && this.topoOverlay.alpha > 0
+    this.applyLighting()
+  }
+
+  /** Winter or summer colours for the relief map. */
+  setSeason(season: Season) {
+    this.season = season
+    this.setBaseMap(this.base)
+  }
+
+  /**
+   * The relief map has its light painted in (from the north-west, like a printed map), so the
+   * globe's sun shading is off unless the real sun is switched on. The other base maps keep it.
+   */
+  private readonly sunLight = new SunLight({ intensity: 2.6 })
+  /** Light from the north-west, 42° up, over the region (as painted into the relief). */
+  private readonly mapLight = (() => {
+    const centre = Cartesian3.fromDegrees(7.96, 46.61)
+    const enu = Transforms.eastNorthUpToFixedFrame(centre)
+    const toLight = new Cartesian3(-0.526, 0.526, 0.669)
+    const dir = Matrix4.multiplyByPointAsVector(enu, Cartesian3.negate(toLight, new Cartesian3()), new Cartesian3())
+    return new DirectionalLight({ direction: Cartesian3.normalize(dir, dir), intensity: 2.4 })
+  })()
+
+  private applyLighting() {
+    const { scene } = this.viewer
+    scene.globe.enableLighting = this.base !== 'relief' || this.sunOn
+    // 3D models (lifts) follow the same light: the real sun, or the map's soft north-west light.
+    scene.light = this.base === 'relief' && !this.sunOn ? this.mapLight : this.sunLight
+    this.terrainShade.setFixedLight(this.base === 'relief' && !this.sunOn)
+    // The live terrain shader is compiled per season, so rebuild the globe material.
+    this.applyGlobeMaterial()
+    this.applyBuildingLook()
+    scene.requestRender()
+  }
+
+  /**
+   * Clay-model buildings: lit like the relief in its fixed light, by the sun otherwise. Roofs
+   * carry snow when the map shows winter (winter relief or the winter map).
+   */
+  private applyBuildingLook() {
+    if (this.trees) this.trees.show = this.treesOn && this.base !== 'aerial'
+    if (!this.buildings) return
+    const fixedLight = this.base === 'relief' && !this.sunOn
+    const snowy = this.base === 'winter' || (this.base === 'relief' && this.season === 'winter')
+    const key = String(fixedLight)
+    let shader = this.buildingShaders.get(key)
+    if (!shader) {
+      shader = createBuildingShader(fixedLight, 'winter')
+      this.buildingShaders.set(key, shader)
+    }
+    shader.setUniform('u_snow', snowy ? 1 : 0)
+    this.buildings.customShader = shader
+    if (this.detailedBuildings) {
+      let d = this.detailedShaders.get(key)
+      if (!d) {
+        d = createDetailedBuildingShader(fixedLight, 'winter')
+        this.detailedShaders.set(key, d)
+      }
+      d.setUniform('u_snow', snowy ? 1 : 0)
+      this.detailedBuildings.customShader = d
+    }
+    // Trees follow the season; on the aerial photos the photographed trees are enough.
+    this.treeShader.setUniform('u_snow', snowy ? 1 : 0)
+    if (this.trees) this.trees.show = this.treesOn && this.base !== 'aerial'
+  }
+
+  /** 3D trees from swisstopo's canopy model, streamed in only near the camera. */
+  private async loadTrees() {
+    try {
+      const tileset = await Cesium3DTileset.fromUrl(import.meta.env.BASE_URL + 'tiles/trees/tileset.json', {
+        maximumScreenSpaceError: 16,
+        shadows: ShadowMode.ENABLED,
+        // Trees are many small instances: keep them out of picking (clicks go to the terrain).
+        enablePick: false,
+      })
+      if (this.destroyed) return
+      tileset.maximumScreenSpaceError = QUALITY[this.quality].trees
+      tileset.customShader = this.treeShader
+      this.trees = tileset
+      this.applyBuildingLook()
+      this.viewer.scene.primitives.add(tileset)
+    } catch (err) {
+      console.warn('3D trees unavailable', err)
+    }
+  }
+
+  /**
+   * Low: fewer pixels of anti-aliasing, coarser terrain and buildings, trees only close by,
+   * lift cabins over half the distance and smaller, hard-edged shadows. High: everything sharp.
+   */
+  setQuality(q: Quality) {
+    this.quality = q
+    localStorage.setItem('firn.quality', q)
+    const Q = QUALITY[q]
+    const { scene } = this.viewer
+    scene.msaaSamples = Q.msaa
+    scene.globe.maximumScreenSpaceError = Q.terrain
+    const sm = this.viewer.shadowMap
+    sm.size = Q.shadowSize
+    sm.softShadows = Q.softShadows
+    if (this.buildings) this.buildings.maximumScreenSpaceError = Q.buildings
+    if (this.detailedBuildings) this.detailedBuildings.maximumScreenSpaceError = Q.buildings
+    if (this.trees) this.trees.maximumScreenSpaceError = Q.trees
+    this.lifts.models.rangeScale = Q.liftRange
+    this.terrainShade.liveFar = Q.liveTerrain
+    scene.requestRender()
+  }
+
+  get qualitySetting() {
+    return this.quality
+  }
+
+  setTreesVisible(v: boolean) {
+    this.treesOn = v
+    this.applyBuildingLook()
+  }
+
+  /** Blends the winter topo map over the aerial photos (0–1). */
+  setTopoOverlay(alpha: number) {
+    this.topoOverlay.alpha = alpha
+    this.topoOverlay.show = this.baseLayers.aerial.show && alpha > 0
+  }
+
+  setLabelsVisible(v: boolean) {
+    this.labels.show = v
+  }
+
+  setBuildingsVisible(v: boolean) {
+    this.buildingsOn = v
+    if (this.buildings) this.buildings.show = v
+    if (this.detailedBuildings) this.detailedBuildings.show = v
+  }
+
+  /** Real sun: light and mountain shadows for the time set in the sun bar. */
+  setShadows(v: boolean) {
+    this.sunOn = v
+    this.viewer.shadows = v
+    this.viewer.terrainShadows = v ? ShadowMode.ENABLED : ShadowMode.DISABLED
+    this.applyLighting()
+  }
+
+  setSunTime(date: Date) {
+    this.viewer.clock.currentTime = JulianDate.fromDate(date)
+    this.viewer.scene.requestRender()
+  }
+
+  async flyToPlace(place: Place) {
+    const view = place.view ?? { heading: 0, pitch: -25, range: 4000 }
+    const height = await this.groundHeight(place.lat, place.lon, place.elevation)
+    this.flyTo(place.lat, place.lon, height, view.heading, view.pitch, view.range)
+  }
+
+  /** Flies to a point on the ground, looking north. */
+  async flyToPoint(lat: number, lon: number, elevation: number, range = 3500) {
+    const height = await this.groundHeight(lat, lon, elevation)
+    this.flyTo(lat, lon, height, 0, -30, range)
+  }
+
+  goHome(duration = 2.2) {
+    const h = 1400
+    this.flyTo(HOME_VIEW.lat, HOME_VIEW.lon, h, HOME_VIEW.heading, HOME_VIEW.pitch, HOME_VIEW.range, duration)
+  }
+
+  /** Turns the view to face north, keeping the point in the centre of the screen fixed. */
+  faceNorth() {
+    this.rotateAroundCentre((cur) => -cur)
+  }
+
+  zoom(factor: number) {
+    const cam = this.viewer.camera
+    const centre = this.pickCentre()
+    const dist = centre ? Cartesian3.distance(cam.positionWC, centre) : cam.positionCartographic.height
+    if (factor > 1) cam.zoomIn(dist * (1 - 1 / factor))
+    else cam.zoomOut(dist * (1 / factor - 1))
+  }
+
+  destroy() {
+    this.destroyed = true
+    this.labels.destroy()
+    this.handler.destroy()
+    this.viewer.destroy()
+  }
+
+  // --- Internals -----------------------------------------------------------
+
+  private flyTo(lat: number, lon: number, height: number, heading: number, pitch: number, range: number, duration = 2.2) {
+    const target = Cartesian3.fromDegrees(lon, lat, height)
+    this.viewer.camera.flyToBoundingSphere(new BoundingSphere(target, 0), {
+      offset: new HeadingPitchRange(CesiumMath.toRadians(heading), CesiumMath.toRadians(pitch), range),
+      duration,
+    })
+  }
+
+  /** Terrain height in metres above sea level (swisstopo's terrain is already referenced to sea level). */
+  private async groundHeight(lat: number, lon: number, fallbackSeaLevel: number) {
+    try {
+      const [c] = await sampleTerrainMostDetailed(this.viewer.terrainProvider, [Cartographic.fromDegrees(lon, lat)])
+      if (c.height !== undefined && Number.isFinite(c.height) && c.height !== 0) return c.height
+    } catch {
+      /* fall through */
+    }
+    return fallbackSeaLevel
+  }
+
+  private pickCentre(): Cartesian3 | undefined {
+    const { scene, camera } = this.viewer
+    const canvas = scene.canvas
+    const ray = camera.getPickRay(new Cartesian2(canvas.clientWidth / 2, canvas.clientHeight / 2))
+    return ray ? scene.globe.pick(ray, scene) : undefined
+  }
+
+  private rotateAroundCentre(delta: (currentHeading: number) => number) {
+    const cam = this.viewer.camera
+    const centre = this.pickCentre()
+    if (!centre) {
+      cam.flyTo({ destination: cam.positionWC, orientation: { heading: 0, pitch: cam.pitch, roll: 0 }, duration: 0.8 })
+      return
+    }
+    const range = Cartesian3.distance(cam.positionWC, centre)
+    const heading = cam.heading + delta(normaliseHeading(cam.heading))
+    cam.flyToBoundingSphere(new BoundingSphere(centre, 0), {
+      offset: new HeadingPitchRange(heading, cam.pitch, range),
+      duration: 0.8,
+    })
+  }
+
+  private keepCameraInRegion = () => {
+    const cam = this.viewer.camera
+    const c = cam.positionCartographic
+    const lon = CesiumMath.toDegrees(c.longitude)
+    const lat = CesiumMath.toDegrees(c.latitude)
+    const m = CAMERA_MARGIN
+    const cl = CesiumMath.clamp(lon, REGION.west - m, REGION.east + m)
+    const ct = CesiumMath.clamp(lat, REGION.south - m, REGION.north + m)
+    const ch = Math.min(c.height, CAMERA_MAX_HEIGHT)
+    if (cl !== lon || ct !== lat || ch !== c.height) {
+      cam.setView({
+        destination: Cartesian3.fromDegrees(cl, ct, ch, Ellipsoid.WGS84),
+        orientation: { heading: cam.heading, pitch: cam.pitch, roll: 0 },
+      })
+    }
+  }
+
+  private emitCamera = () => {
+    const cam = this.viewer.camera
+    this.onCamera?.({
+      headingDeg: CesiumMath.toDegrees(normaliseHeading(cam.heading)),
+      pitchDeg: CesiumMath.toDegrees(cam.pitch),
+      altitude: cam.positionCartographic.height,
+    })
+  }
+
+  private pendingMove?: Cartesian2
+  private moveScheduled = false
+
+  private handleMouseMove = (movement: { endPosition: Cartesian2 }) => {
+    if (this.routes.editing) this.routes.handleDrag(movement.endPosition)
+    this.pendingMove = Cartesian2.clone(movement.endPosition, this.pendingMove)
+    if (this.moveScheduled) return
+    this.moveScheduled = true
+    requestAnimationFrame(() => {
+      this.moveScheduled = false
+      if (this.destroyed || !this.pendingMove) return
+      const { scene, camera } = this.viewer
+      const ray = camera.getPickRay(this.pendingMove)
+      const hit = ray ? scene.globe.pick(ray, scene) : undefined
+      if (!hit) {
+        this.onPointer?.(null)
+        return
+      }
+      const c = Cartographic.fromCartesian(hit)
+      const lat = CesiumMath.toDegrees(c.latitude)
+      const lon = CesiumMath.toDegrees(c.longitude)
+      // Near the horizon the pick can land on a not-yet-loaded tile far below the surface.
+      this.onPointer?.(c.height > -100 ? { lat, lon, elevation: c.height } : null)
+
+      const picked = scene.pick(this.pendingMove, 6, 6)?.id
+      if (this.routes.editing) {
+        scene.canvas.style.cursor = typeof picked?.id === 'string' && picked.id.startsWith('edit:') ? 'grab' : 'crosshair'
+        this.onLiftHover?.(null)
+        this.onRouteHover?.(null)
+        return
+      }
+      const route = this.routes.routeForEntity(picked)
+      this.onRouteHover?.(route ? { route, x: this.pendingMove.x, y: this.pendingMove.y } : null)
+      const lift = route ? null : this.lifts.infoForEntity(picked)
+      const key = lift?.key ?? null
+      if (key !== this.hoveredLift) {
+        this.hoveredLift = key
+        this.lifts.setHighlighted([this.hoveredLift, this.selectedLift])
+      }
+      scene.canvas.style.cursor = route || lift ? 'pointer' : ''
+      this.onLiftHover?.(lift ? { lift, x: this.pendingMove.x, y: this.pendingMove.y } : null)
+    })
+  }
+
+  private handleClick = (click: { position: Cartesian2 }) => {
+    const { scene, camera } = this.viewer
+    const picked = scene.pick(click.position, 6, 6)?.id
+    if (this.routes.editing) {
+      this.routes.handleClick(click.position, picked)
+      return
+    }
+    const route = this.routes.routeForEntity(picked)
+    if (route) {
+      this.onRouteClick?.(route)
+      return
+    }
+    const lift = this.lifts.infoForEntity(picked)
+    if (lift) {
+      this.selectLift(lift)
+      return
+    }
+    const ray = camera.getPickRay(click.position)
+    const hit = ray ? scene.globe.pick(ray, scene) : undefined
+    if (!hit) {
+      this.clearPoint()
+      return
+    }
+    const c = Cartographic.fromCartesian(hit)
+    void this.measureAt(CesiumMath.toDegrees(c.latitude), CesiumMath.toDegrees(c.longitude), c.height)
+  }
+
+  /** Measures slope and aspect at a point and marks it on the map. */
+  async measureAt(lat: number, lon: number, approxHeight = 0) {
+    this.selectLift(null, false)
+    const seq = ++this.measureSeq
+    this.placePointMarker(lat, lon, null)
+    this.onPointSelect?.({ lat, lon, elevation: approxHeight, slope: 0, bearing: 0, pending: true })
+    try {
+      const m = await measurePoint(this.viewer.terrainProvider, lat, lon)
+      if (seq !== this.measureSeq || this.destroyed) return // a newer click won
+      this.placePointMarker(lat, lon, slopeClass(m.slope)?.color ?? '#ffffff')
+      this.onPointSelect?.(m)
+    } catch (err) {
+      console.warn('Slope measurement failed', err)
+      if (seq === this.measureSeq) this.clearPoint()
+    }
+  }
+
+  clearPoint() {
+    this.measureSeq++
+    if (this.pointMarker) this.pointMarker.show = false
+    this.onPointSelect?.(null)
+  }
+
+  private placePointMarker(lat: number, lon: number, color: string | null) {
+    const position = Cartesian3.fromDegrees(lon, lat)
+    if (!this.pointMarker) {
+      this.pointMarker = this.viewer.entities.add({
+        position,
+        point: {
+          pixelSize: 12,
+          color: Color.WHITE,
+          outlineColor: Color.fromCssColorString('#0b0f14'),
+          outlineWidth: 3,
+          heightReference: HeightReference.CLAMP_TO_GROUND,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      })
+    }
+    this.pointMarker.position = new ConstantPositionProperty(position)
+    if (this.pointMarker.point) this.pointMarker.point.color = new ConstantProperty(Color.fromCssColorString(color ?? '#ffffff'))
+    this.pointMarker.show = true
+  }
+
+  private slopeWanted = false
+  setSlopeVisible(v: boolean) {
+    this.slopeWanted = v
+    // The critical-slopes view uses the official slope classes for steepness.
+    this.slopeOverlay.show = v || !!this.critical
+  }
+
+  setSlopeOpacity(alpha: number) {
+    this.slopeOverlay.alpha = alpha
+  }
+
+  /** Tints slopes steeper than `minSlopeDeg` by the direction they face; null turns it off. */
+  setAspectView(minSlopeDeg: number | null) {
+    this.aspectMin = minSlopeDeg
+    this.applyGlobeMaterial()
+  }
+
+  /** Highlights slopes in the bulletin's critical aspects and elevations; null turns it off. */
+  setCriticalTerrain(bulletins: RegionBulletin[] | null) {
+    this.critical = bulletins
+    this.slopeOverlay.show = this.slopeWanted || !!bulletins
+    this.applyGlobeMaterial()
+  }
+
+  /**
+   * The globe material: live cliff shading on the relief map, with the aspect or critical-slopes
+   * overlay composited on top when one is on.
+   */
+  private applyGlobeMaterial() {
+    const globe = this.viewer.scene.globe
+    const over = this.critical
+      ? criticalFabric(this.critical)
+      : this.aspectMin !== null
+        ? aspectFabric(this.aspectMin, 0.55)
+        : null
+    const cliff = this.cliffsOn && this.base === 'relief' ? this.terrainShade.fabric(this.season) : null
+    this.cliffUniforms = undefined
+    if (!over && !cliff) {
+      globe.material = undefined
+    } else if (!cliff) {
+      globe.material = new Material({ fabric: over!, translucent: true })
+    } else if (!over) {
+      const material = new Material({ fabric: cliff, translucent: true })
+      this.cliffUniforms = material.uniforms
+      globe.material = material
+    } else {
+      // Overlay "over" the cliff colour (premultiplied alpha compositing).
+      const a = '(over.alpha + cliff.alpha * (1.0 - over.alpha))'
+      const material = new Material({
+        fabric: {
+          type: `FirnGlobe${++this.globeSerial}`,
+          materials: { cliff, over: over! },
+          components: {
+            diffuse: `mix(cliff.diffuse, over.diffuse, over.alpha / max(${a}, 0.001))`,
+            alpha: a,
+          },
+        },
+        translucent: true,
+      })
+      this.cliffUniforms = (material as unknown as { materials: Record<string, Material> }).materials.cliff.uniforms
+      globe.material = material
+    }
+    this.syncCliffs()
+  }
+
+  private syncCliffs = () => {
+    if (this.cliffUniforms) this.terrainShade.update(this.viewer.scene, this.cliffUniforms)
+  }
+
+  /** Live terrain on the relief map: drawn from the 3D shape near the camera and on cliffs. */
+  setCliffs(v: boolean) {
+    this.cliffsOn = v
+    this.applyGlobeMaterial()
+    this.viewer.scene.requestRender()
+  }
+
+  private handleDown = (e: { position: Cartesian2 }) => {
+    if (!this.routes.editing) return
+    if (this.routes.handleDown(this.viewer.scene.pick(e.position, 8, 8)?.id)) {
+      this.viewer.scene.screenSpaceCameraController.enableInputs = false
+      this.viewer.scene.canvas.style.cursor = 'grabbing'
+    }
+  }
+
+  private handleUp = () => {
+    if (this.routes.handleUp()) this.viewer.scene.screenSpaceCameraController.enableInputs = true
+  }
+
+  private handleRightClick = (e: { position: Cartesian2 }) => {
+    if (this.routes.editing) this.routes.handleRightClick(this.viewer.scene.pick(e.position, 8, 8)?.id)
+  }
+
+  /** Frames a whole route. */
+  flyToRoute(route: Route) {
+    const sphere = this.routes.boundingSphere(route)
+    if (!sphere) return
+    const cam = this.viewer.camera
+    cam.flyToBoundingSphere(sphere, {
+      offset: new HeadingPitchRange(cam.heading, CesiumMath.toRadians(-40), Math.max(3000, sphere.radius * 3.4)),
+      duration: 1.8,
+    })
+  }
+
+  selectLift(lift: LiftInfo | null, clearPoint = true) {
+    if (lift && clearPoint) this.clearPoint()
+    this.selectedLift = lift?.key ?? null
+    this.lifts.setHighlighted([this.hoveredLift, this.selectedLift])
+    this.onLiftSelect?.(lift)
+  }
+
+  /** Frames a lift from the side, looking across it. */
+  flyToLift(key: string) {
+    const sphere = this.lifts.boundingSphere(key)
+    if (!sphere) return
+    this.viewer.camera.flyToBoundingSphere(sphere, {
+      offset: new HeadingPitchRange(this.viewer.camera.heading, CesiumMath.toRadians(-28), Math.max(1200, sphere.radius * 3.2)),
+      duration: 1.8,
+    })
+  }
+}
+
+function normaliseHeading(h: number) {
+  // Returns heading in (-π, π] so "turn to north" takes the short way round.
+  let v = h % CesiumMath.TWO_PI
+  if (v > Math.PI) v -= CesiumMath.TWO_PI
+  if (v <= -Math.PI) v += CesiumMath.TWO_PI
+  return v
+}
+
+/** Today at 10:30 Swiss time — good raking light on the north and east faces. */
+export function defaultSunTime(): Date {
+  const now = new Date()
+  return swissTime(now.getFullYear(), now.getMonth(), now.getDate(), 10.5)
+}
+
+/** Builds a Date for a wall-clock time in Zurich, accounting for summer time. */
+export function swissTime(year: number, month: number, day: number, hours: number): Date {
+  const h = Math.floor(hours)
+  const min = Math.round((hours - h) * 60)
+  const guess = new Date(Date.UTC(year, month, day, h, min))
+  const offset = zurichOffsetMinutes(guess)
+  return new Date(guess.getTime() - offset * 60_000)
+}
+
+function zurichOffsetMinutes(d: Date): number {
+  const part = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Zurich', timeZoneName: 'shortOffset' })
+    .formatToParts(d)
+    .find((p) => p.type === 'timeZoneName')?.value // e.g. "GMT+1"
+  const m = part?.match(/GMT([+-]\d+)(?::(\d+))?/)
+  if (!m) return 60
+  const sign = m[1].startsWith('-') ? -1 : 1
+  return Number(m[1]) * 60 + sign * Number(m[2] ?? 0)
+}

@@ -1,0 +1,48 @@
+{
+  "name": "skitour-map",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/copy-cesium.mjs && vite",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "postinstall": "node scripts/copy-cesium.mjs",
+    "data:lifts": "node scripts/fetch-lifts.mjs",
+    "data:routes": "node scripts/fetch-sac-routes.mjs",
+    "relief:fetch": "node scripts/relief/fetch.mjs && node scripts/relief/fetch.mjs --res 0.5",
+    "relief:tiles": "node scripts/relief/tiles.mjs --res 0.5",
+    "relief:tests": "node scripts/relief/prepare.mjs && node scripts/relief/render-tests.mjs",
+    "data:names": "node scripts/fetch-names.mjs",
+    "models:lifts": "node scripts/build-lift-models.mjs",
+    "trees:detect": "node scripts/trees/detect.mjs",
+    "trees:tiles": "node scripts/trees/build-tiles.mjs",
+    "relief:live": "node scripts/relief/live-maps.mjs",
+    "relief:photo": "node scripts/relief/photo.mjs fetch && node scripts/relief/photo.mjs bake",
+    "buildings:fetch": "node scripts/buildings/fetch.mjs",
+    "buildings:tiles": "node scripts/buildings/build-tiles.mjs",
+    "relief:village": "node scripts/relief/village.mjs zones && node scripts/relief/village.mjs fetch && node scripts/relief/village.mjs bake"
+  },
+  "dependencies": {
+    "@fontsource-variable/ibm-plex-sans": "^5.3.1",
+    "@fontsource-variable/source-serif-4": "^5.3.2",
+    "cesium": "^1.148.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@mapbox/vector-tile": "^3.0.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "earcut": "^3.2.5",
+    "geotiff": "^3.0.5",
+    "oxlint": "^1.97.0",
+    "pbf": "^5.2.1",
+    "sharp": "^0.35.6",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.3"
+  }
+}
