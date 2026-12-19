@@ -536,3 +536,17 @@ a.chip { text-decoration: none; color: var(--text); display: inline-flex; align-
   transition: color 120ms ease;
 }
 .sunbar-off:hover { color: var(--text); }
+
+/* Speed meter (Shift+P) */
+.perf-meter {
+  position: absolute; top: 64px; right: 64px; z-index: 30;
+  background: rgba(8, 12, 20, 0.88); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px;
+  padding: 10px 12px; color: #d8e2ee; font: 12px/1.45 ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  pointer-events: auto;
+}
+.perf-meter pre { margin: 0 0 8px; font: inherit; white-space: pre; }
+.perf-meter button {
+  font: inherit; color: inherit; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px; padding: 4px 10px; cursor: pointer;
+}
+.perf-meter button:disabled { opacity: 0.6; cursor: default; }

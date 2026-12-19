@@ -1,4 +1,5 @@
 import {
+  RequestScheduler,
   BoundingSphere,
   Cartesian2,
   Cartesian3,
@@ -44,6 +45,8 @@ import { TerrainShading } from './terrainMaterial'
 import { criticalFabric } from './criticalMaterial'
 import { ConditionsLayer } from './ConditionsLayer'
 import { LabelLayer } from './LabelLayer'
+import { PerfMeter, runBenchmark, type BenchmarkResult } from './perf'
+import { skipTilesInside } from './tileSkip'
 import { createBuildingShader, createDetailedBuildingShader } from './buildingShader'
 import { createTreeShader } from './treeShader'
 import { SURROUND_NAVY, SURROUND_RECT, surroundVeil } from './surround'
@@ -58,6 +61,24 @@ const QUALITY: Record<Quality, { msaa: number; terrain: number; buildings: numbe
   low: { msaa: 1, terrain: 2.5, buildings: 16, trees: 44, liftRange: 0.5, liveTerrain: 0, shadowSize: 2048, softShadows: false },
 }
 
+/**
+ * Cesium re-renders a light probe for each tileset whenever the camera has moved about a
+ * kilometre (a 25–70 ms frame). The buildings draw their own light and the trees look the same
+ * without it, so it is off.
+ */
+const NO_LIGHT_PROBE = { enabled: false }
+
+/** Per-frame time (ms) for preparing loaded terrain and map tiles: while moving, and when still. */
+const LOAD_SLICE_MOVING = 3
+const LOAD_SLICE_STILL = 14
+
+/** Engine methods that only read or schedule, so calling them needs no new frame. */
+const NO_REDRAW = new Set(['destroy', 'boundingSphere', 'routeForEntity', 'infoForEntity', 'benchmark', 'qualitySetting', 'groundHeight', 'pickCentre', 'scheduleReadout', 'scheduleHover', 'timedInput', 'pointerWork', 'updateReadout'])
+
+/** Mouse handling rate limits (ms): elevation readout and hover on lifts and routes. */
+const READOUT_INTERVAL = 66
+const HOVER_INTERVAL = 100
+
 const BUILDINGS_URL = 'https://3d.geo.admin.ch/ch.swisstopo.swissbuildings3d.3d/v1/tileset.json'
 /** Our own detailed buildings (scripts/buildings/build-tiles.mjs, swissBUILDINGS3D 3.0) inside the app region. */
 const DETAILED_BUILDINGS_URL = import.meta.env.BASE_URL + 'tiles/buildings/tileset.json'
@@ -66,6 +87,8 @@ const DETAILED_BUILDINGS_URL = import.meta.env.BASE_URL + 'tiles/buildings/tiles
  * so swisstopo's buildings are clipped away inside it and kept only in the surroundings.
  */
 const DETAILED_BUILDINGS_AREA = [7.751181, 46.482887, 8.154866, 46.48106, 8.15833, 46.74192, 7.752692, 46.743756]
+/** The largest lon/lat rectangle inside that area, less a small margin (degrees). */
+const DETAILED_BUILDINGS_INNER = Rectangle.fromDegrees(7.752692 + 0.0005, 46.482887 + 0.0005, 8.154866 - 0.0005, 46.74192 - 0.0005)
 const wmts = (layer: string, ext: 'jpeg' | 'png') =>
   `https://wmts.geo.admin.ch/1.0.0/${layer}/default/current/3857/{z}/{x}/{y}.${ext}`
 
@@ -235,6 +258,10 @@ export class MapEngine {
   onCamera?: (info: CameraInfo) => void
 
   constructor(container: HTMLElement) {
+    // More map files in flight at once (Cesium allows 18 per server, 50 in all). swisstopo's and
+    // GitHub's servers handle many parallel requests: a new view loaded ~25% faster in tests.
+    RequestScheduler.maximumRequestsPerServer = 48
+    RequestScheduler.maximumRequests = 120
     this.viewer = new Viewer(container, {
       showRenderLoopErrors: false,
       baseLayer: false,
@@ -270,6 +297,14 @@ export class MapEngine {
     globe.tileCacheSize = 1000 // keep more terrain in memory: less reloading when panning back
     globe.loadingDescendantLimit = 40
     globe.preloadSiblings = true
+    // How long per frame Cesium may spend turning downloaded terrain and map tiles into graphics
+    // data (default 5 ms). Little while the camera moves, so moving stays smooth; more while it
+    // is still, so the view sharpens faster.
+    const surface = (globe as unknown as { _surface: { _loadQueueTimeSlice: number } })._surface
+    const setSlice = (ms: number) => (surface._loadQueueTimeSlice = ms)
+    setSlice(LOAD_SLICE_STILL)
+    this.viewer.camera.moveStart.addEventListener(() => setSlice(LOAD_SLICE_MOVING))
+    this.viewer.camera.moveEnd.addEventListener(() => setSlice(LOAD_SLICE_STILL))
     scene.fog.enabled = true
     scene.fog.density = 1.2e-4
     scene.highDynamicRange = false
@@ -345,6 +380,16 @@ export class MapEngine {
     this.handler = new ScreenSpaceEventHandler(scene.canvas)
     this.handler.setInputAction(this.handleMouseMove, ScreenSpaceEventType.MOUSE_MOVE)
     this.handler.setInputAction(this.handleClick, ScreenSpaceEventType.LEFT_CLICK)
+    this.viewer.camera.moveStart.addEventListener(this.onCameraMoveStart)
+    this.viewer.camera.moveEnd.addEventListener(this.onCameraMoveEnd)
+    scene.canvas.addEventListener('pointerdown', this.onPointerDown)
+    window.addEventListener('pointerup', this.onPointerUp)
+    window.addEventListener('pointercancel', this.onPointerUp)
+    const stopWarm = scene.globe.tileLoadProgressEvent.addEventListener((pending: number) => {
+      if (pending !== 0) return
+      stopWarm()
+      this.warmUpPicking()
+    })
 
     this.lifts = new LiftLayer(this.viewer)
     this.routes = new RouteLayer(this.viewer)
@@ -361,6 +406,8 @@ export class MapEngine {
     this.handler.setInputAction(this.handleRightClick, ScreenSpaceEventType.RIGHT_CLICK)
 
     this.labels = new LabelLayer(this.viewer)
+    this.renderOnDemand()
+    this.perf = new PerfMeter(this.viewer, () => [this.buildings, this.detailedBuildings, this.trees], () => this.benchmark())
     this.setQuality(this.quality)
     this.setSunTime(defaultSunTime())
     this.goHome(0)
@@ -393,6 +440,7 @@ export class MapEngine {
         // Only the surroundings show these (the region is clipped away), but the shadow pass
         // ignores the clipping and drew all of them: casting cost ~40 ms a frame in real sun.
         shadows: ShadowMode.RECEIVE_ONLY,
+        environmentMapOptions: NO_LIGHT_PROBE,
       })
       if (this.destroyed) return
       tileset.maximumScreenSpaceError = QUALITY[this.quality].buildings
@@ -406,17 +454,23 @@ export class MapEngine {
       const detailed = await Cesium3DTileset.fromUrl(DETAILED_BUILDINGS_URL, {
         maximumScreenSpaceError: 8,
         shadows: ShadowMode.ENABLED,
+        environmentMapOptions: NO_LIGHT_PROBE,
       })
       if (this.destroyed) return
       detailed.maximumScreenSpaceError = QUALITY[this.quality].buildings
       detailed.show = this.buildingsOn
       this.detailedBuildings = detailed
+      // Buildings bring their own shaders: compile their picking versions once they show.
+      detailed.initialTilesLoaded.addEventListener(this.warmUpPicking)
       this.viewer.scene.primitives.add(detailed)
       // Only now hide swisstopo's buildings inside the region, so there is never a gap.
-      if (this.buildings)
+      if (this.buildings) {
         this.buildings.clippingPolygons = new ClippingPolygonCollection({
           polygons: [new ClippingPolygon({ positions: Cartesian3.fromDegreesArray(DETAILED_BUILDINGS_AREA) })],
         })
+        // Don't even load the tiles that the clipping would hide completely.
+        skipTilesInside(this.buildings, DETAILED_BUILDINGS_INNER)
+      }
       this.applyBuildingLook()
     } catch (err) {
       console.warn('Detailed buildings unavailable, keeping swisstopo buildings', err)
@@ -506,6 +560,7 @@ export class MapEngine {
       const tileset = await Cesium3DTileset.fromUrl(import.meta.env.BASE_URL + 'tiles/trees/tileset.json', {
         maximumScreenSpaceError: 16,
         shadows: ShadowMode.ENABLED,
+        environmentMapOptions: NO_LIGHT_PROBE,
         // Trees are many small instances: keep them out of picking (clicks go to the terrain).
         enablePick: false,
       })
@@ -610,8 +665,75 @@ export class MapEngine {
     else cam.zoomOut(dist * (1 / factor - 1))
   }
 
+  /**
+   * Draws a new frame only when something changes, instead of 60+ times a second all the time.
+   * Cesium itself redraws when the camera moves and while map tiles and models load. On top of
+   * that: every engine call (all UI changes go through one) asks for a frame, as do changes to the
+   * map's entities, and while moving cabins are in view the map keeps drawing every frame.
+   */
+  private renderOnDemand() {
+    const scene = this.viewer.scene
+    scene.requestRenderMode = true
+    scene.maximumRenderTimeChange = Infinity
+    const request = () => {
+      if (!this.destroyed) scene.requestRender()
+    }
+    scene.postRender.addEventListener(() => {
+      if (this.lifts.models.animating) request()
+    })
+    // Every method call on the engine and the layers the UI talks to (lifts, routes, conditions)
+    // may change what is drawn.
+    const redrawAfterCalls = (target: object) => {
+      const proto = Object.getPrototypeOf(target) as Record<string, unknown>
+      for (const name of Object.getOwnPropertyNames(proto)) {
+        const d = Object.getOwnPropertyDescriptor(proto, name)
+        if (name === 'constructor' || NO_REDRAW.has(name) || typeof d?.value !== 'function') continue
+        const fn = d.value as (...args: unknown[]) => unknown
+        Object.defineProperty(target, name, {
+          configurable: true,
+          writable: true,
+          value: (...args: unknown[]) => {
+            const result = fn.apply(target, args)
+            request()
+            if (result instanceof Promise) void result.finally(request)
+            return result
+          },
+        })
+      }
+    }
+    for (const target of [this, this.lifts, this.routes, this.conditions]) redrawAfterCalls(target)
+    // Entities added, removed or changed later (stations, routes, lift lines).
+    const watch = (ds: { entities: { collectionChanged: { addEventListener: (f: () => void) => void } } }) =>
+      ds.entities.collectionChanged.addEventListener(request)
+    for (let i = 0; i < this.viewer.dataSources.length; i++) watch(this.viewer.dataSources.get(i))
+    this.viewer.dataSources.dataSourceAdded.addEventListener((_c, ds) => {
+      watch(ds)
+      request()
+    })
+    this.viewer.dataSources.dataSourceRemoved.addEventListener(request)
+    window.addEventListener('resize', request)
+    // While a route is being drawn, dragged points and lines follow the mouse through live
+    // properties that Cesium does not watch, so every mouse move asks for a frame then.
+    this.viewer.scene.canvas.addEventListener('pointermove', () => {
+      if (this.routes.editing) request()
+    })
+  }
+
+  /** Speed meter (also toggled with Shift+P). */
+  readonly perf: PerfMeter
+
+  /** Flies a fixed path with timed frames; see perf.ts. */
+  benchmark(): Promise<BenchmarkResult> {
+    return runBenchmark(this.viewer, (pos) => this.pointerWork(pos))
+  }
+
   destroy() {
     this.destroyed = true
+    clearTimeout(this.readoutTimer)
+    clearTimeout(this.hoverTimer)
+    window.removeEventListener('pointerup', this.onPointerUp)
+    window.removeEventListener('pointercancel', this.onPointerUp)
+    this.perf.destroy()
     this.labels.destroy()
     this.handler.destroy()
     this.viewer.destroy()
@@ -687,47 +809,155 @@ export class MapEngine {
   }
 
   private pendingMove?: Cartesian2
-  private moveScheduled = false
+  // Mouse handling costs a few ms per check (the hover check draws the scene once more), so it
+  // is rate-limited, and the hover check is skipped while the camera moves or a button is held.
+  private cameraMoving = false
+  private pointerDown = false
+  private lastReadoutAt = 0
+  private lastHoverAt = 0
+  private readoutTimer = 0
+  private hoverTimer = 0
+  private hoverShown = false
+  private readonly scratchPick = new Cartesian3()
 
   private handleMouseMove = (movement: { endPosition: Cartesian2 }) => {
     if (this.routes.editing) this.routes.handleDrag(movement.endPosition)
     this.pendingMove = Cartesian2.clone(movement.endPosition, this.pendingMove)
-    if (this.moveScheduled) return
-    this.moveScheduled = true
-    requestAnimationFrame(() => {
-      this.moveScheduled = false
-      if (this.destroyed || !this.pendingMove) return
-      const { scene, camera } = this.viewer
-      const ray = camera.getPickRay(this.pendingMove)
-      const hit = ray ? scene.globe.pick(ray, scene) : undefined
-      if (!hit) {
-        this.onPointer?.(null)
-        return
-      }
-      const c = Cartographic.fromCartesian(hit)
-      const lat = CesiumMath.toDegrees(c.latitude)
-      const lon = CesiumMath.toDegrees(c.longitude)
-      // Near the horizon the pick can land on a not-yet-loaded tile far below the surface.
-      this.onPointer?.(c.height > -100 ? { lat, lon, elevation: c.height } : null)
+    this.scheduleReadout()
+    this.scheduleHover()
+  }
 
-      const picked = scene.pick(this.pendingMove, 6, 6)?.id
-      if (this.routes.editing) {
-        scene.canvas.style.cursor = typeof picked?.id === 'string' && picked.id.startsWith('edit:') ? 'grab' : 'crosshair'
-        this.onLiftHover?.(null)
-        this.onRouteHover?.(null)
-        return
-      }
-      const route = this.routes.routeForEntity(picked)
-      this.onRouteHover?.(route ? { route, x: this.pendingMove.x, y: this.pendingMove.y } : null)
-      const lift = route ? null : this.lifts.infoForEntity(picked)
-      const key = lift?.key ?? null
-      if (key !== this.hoveredLift) {
-        this.hoveredLift = key
-        this.lifts.setHighlighted([this.hoveredLift, this.selectedLift])
-      }
-      scene.canvas.style.cursor = route || lift ? 'pointer' : ''
-      this.onLiftHover?.(lift ? { lift, x: this.pendingMove.x, y: this.pendingMove.y } : null)
-    })
+  /** Elevation readout: at most ~15 times a second, always ending at the latest position. */
+  private scheduleReadout() {
+    if (this.readoutTimer) return
+    const wait = Math.max(0, READOUT_INTERVAL - (performance.now() - this.lastReadoutAt))
+    this.readoutTimer = window.setTimeout(() => {
+      this.readoutTimer = 0
+      if (this.destroyed || !this.pendingMove) return
+      this.lastReadoutAt = performance.now()
+      this.timedInput(() => this.updateReadout(this.pendingMove!))
+    }, wait)
+  }
+
+  /** Hover on lifts and routes: at most ~10 times a second, never while the view moves. */
+  private scheduleHover() {
+    if (this.cameraMoving || this.pointerDown) {
+      this.clearHover()
+      return
+    }
+    if (this.hoverTimer) return
+    const wait = Math.max(0, HOVER_INTERVAL - (performance.now() - this.lastHoverAt))
+    this.hoverTimer = window.setTimeout(() => {
+      this.hoverTimer = 0
+      if (this.destroyed || !this.pendingMove || this.cameraMoving || this.pointerDown) return
+      this.lastHoverAt = performance.now()
+      this.timedInput(() => this.updateHover(this.pendingMove!))
+    }, wait)
+  }
+
+  private timedInput(fn: () => void) {
+    const t0 = performance.now()
+    fn()
+    this.perf.addInputTime(performance.now() - t0)
+  }
+
+  /** What one mouse move costs when both checks run (used by the benchmark). */
+  private pointerWork(pos: Cartesian2) {
+    this.updateReadout(pos)
+    this.updateHover(pos)
+  }
+
+  /**
+   * Position and elevation under the mouse. The position comes from the depth the GPU already
+   * drew (cheap), the height from the terrain at that spot (so roofs and trees don't count).
+   */
+  private updateReadout(pos: Cartesian2) {
+    const { scene } = this.viewer
+    const hit = scene.pickPositionSupported ? scene.pickPosition(pos, this.scratchPick) : undefined
+    if (!hit) {
+      this.onPointer?.(null)
+      return
+    }
+    const c = Cartographic.fromCartesian(hit)
+    if (!c) {
+      this.onPointer?.(null)
+      return
+    }
+    const ground = scene.globe.getHeight(c)
+    const elevation = ground ?? c.height
+    // Near the horizon the depth can land on a not-yet-loaded tile far below the surface.
+    this.onPointer?.(elevation > -100 ? { lat: CesiumMath.toDegrees(c.latitude), lon: CesiumMath.toDegrees(c.longitude), elevation } : null)
+  }
+
+  private updateHover(pos: Cartesian2) {
+    const { scene } = this.viewer
+    const picked = scene.pick(pos, 6, 6)?.id
+    if (this.routes.editing) {
+      scene.canvas.style.cursor = typeof picked?.id === 'string' && picked.id.startsWith('edit:') ? 'grab' : 'crosshair'
+      this.onLiftHover?.(null)
+      this.onRouteHover?.(null)
+      return
+    }
+    const route = this.routes.routeForEntity(picked)
+    this.onRouteHover?.(route ? { route, x: pos.x, y: pos.y } : null)
+    const lift = route ? null : this.lifts.infoForEntity(picked)
+    const key = lift?.key ?? null
+    if (key !== this.hoveredLift) {
+      this.hoveredLift = key
+      this.lifts.setHighlighted([this.hoveredLift, this.selectedLift])
+    }
+    scene.canvas.style.cursor = route || lift ? 'pointer' : ''
+    this.onLiftHover?.(lift ? { lift, x: pos.x, y: pos.y } : null)
+    this.hoverShown = !!(route || lift)
+  }
+
+  /** Drops any hover highlight (while the view moves). */
+  private clearHover() {
+    if (!this.hoverShown) return
+    this.hoverShown = false
+    if (this.hoveredLift) {
+      this.hoveredLift = null
+      this.lifts.setHighlighted([null, this.selectedLift])
+    }
+    this.onLiftHover?.(null)
+    this.onRouteHover?.(null)
+    if (!this.routes.editing) this.viewer.scene.canvas.style.cursor = ''
+  }
+
+  private onCameraMoveStart = () => {
+    this.cameraMoving = true
+    this.clearHover()
+  }
+
+  private onCameraMoveEnd = () => {
+    this.cameraMoving = false
+    this.scheduleHover()
+  }
+
+  private onPointerDown = () => {
+    this.pointerDown = true
+    this.clearHover()
+  }
+
+  private onPointerUp = () => {
+    if (!this.pointerDown) return
+    this.pointerDown = false
+    this.scheduleHover()
+  }
+
+  /**
+   * The first hover check compiles picking versions of every shader in view (~0.5 s). Do that
+   * once the first view has loaded, while the user is still looking, not on their first hover.
+   */
+  private warmUpPicking = () => {
+    const run = () => {
+      if (this.destroyed) return
+      const c = this.viewer.scene.canvas
+      this.viewer.scene.pick(new Cartesian2(c.clientWidth / 2, c.clientHeight / 2))
+    }
+    const idle = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void }).requestIdleCallback
+    if (idle) idle(run, { timeout: 2000 })
+    else setTimeout(run, 200)
   }
 
   private handleClick = (click: { position: Cartesian2 }) => {

@@ -49,6 +49,13 @@ const base = process.env.BASE_PATH ?? '/'
 export default defineConfig({
   base,
   plugins: [react(), slfProxy()],
+  server: {
+    // The map data is ~75,000 files (public/tiles, public/models) plus gigabytes of raw downloads
+    // (data/). Watching them made the dev server slow to answer and use gigabytes of memory.
+    watch: {
+      ignored: ['**/data/**', '**/public/tiles/**', '**/public/models/**', '**/public/cesium/**', '**/dist/**', '**/style-tests/**'],
+    },
+  },
   define: {
     CESIUM_BASE_URL: JSON.stringify(base + 'cesium'),
   },

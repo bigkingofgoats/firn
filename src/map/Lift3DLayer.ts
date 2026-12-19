@@ -6,6 +6,15 @@ import {
   Cartesian3,
   Cartographic,
   Color,
+  CustomShader,
+  Intersect,
+  PixelDatatype,
+  PixelFormat,
+  TextureMagnificationFilter,
+  TextureMinificationFilter,
+  TextureUniform,
+  UniformType,
+  VaryingType,
   Material,
   Matrix3,
   Matrix4,
@@ -29,6 +38,7 @@ import {
   type Lift3DType,
 } from './liftGeometry'
 import type { LiftKind } from './lifts'
+import { instancedGlb } from './instancedGlb'
 
 /** Show pylons and cables within this distance of the camera (m). */
 const STRUCTURE_RANGE = 9_000
@@ -51,9 +61,20 @@ interface Built {
   plan: LiftPlan
   sphere: BoundingSphere
   structure?: PrimitiveCollection
-  cabins?: { models: Model[]; loop?: PathPoint[]; tracks?: [PathPoint[], PathPoint[]] }
+  cabins?: { models: Model[]; loop?: PathPoint[]; tracks?: [PathPoint[], PathPoint[]]; shader?: CustomShader; total?: number }
+  /** The lift's own frame (east-north-up at its bottom end), in which its batches are placed. */
+  frame: Matrix4
+  frameInv: Matrix4
   cabinRoot?: PrimitiveCollection
+  /** Within range of the camera (pylons, cabins); refreshed a few times a second. */
+  near?: boolean
+  close?: boolean
+  /** Bounding sphere padded for pylon bases and shadows, for the per-frame view test. */
+  viewSphere: BoundingSphere
 }
+
+/** Extra radius for the view test: pylons hang below the cable, and lifts cast shadows (m). */
+const VIEW_MARGIN = 150
 
 const MODEL_URL = (name: string) => `${import.meta.env.BASE_URL}models/lifts/${name}.glb`
 
@@ -75,6 +96,38 @@ export class Lift3DLayer {
     this.viewer = viewer
     viewer.scene.primitives.add(this.root)
     viewer.scene.preUpdate.addEventListener(this.tick)
+    // The map only draws when something changes, and the range check runs while it draws: check
+    // once more where the camera came to rest, so lifts that just came into range get built.
+    viewer.camera.moveEnd.addEventListener(this.recheck)
+  }
+
+  /**
+   * The lift piece built last, until its models have finished their graphics setup (Cesium does
+   * that in the frames after creating them): the next piece waits, so two don't set up in the
+   * same frame. Pieces out of view don't set up until they come into view, so they aren't waited
+   * for. Checked in tick, once per drawn frame.
+   */
+  private settling?: { coll: PrimitiveCollection; frames: number }
+
+  private isSettled() {
+    const st = this.settling
+    if (!st) return true
+    st.frames++
+    let ready = true
+    for (let i = 0; i < st.coll.length; i++) {
+      const m = st.coll.get(i)
+      if (m instanceof Model && !m.ready) ready = false
+    }
+    if (ready || (st.frames > 2 && !st.coll.show) || st.frames > 90) this.settling = undefined
+    return !this.settling
+  }
+
+  /** The lift piece being built right now (see tick). */
+  private building?: Promise<unknown>
+
+  private recheck = () => {
+    this.lastCheck = 0
+    this.viewer.scene.requestRender()
   }
 
   /**
@@ -98,11 +151,16 @@ export class Lift3DLayer {
       fitHeights(plan, g)
       const centre = track(plan, 1, -plan.spec.gauge / 2).map((p) => this.toCartesian(plan, p))
       centres.set(input.key, centre)
+      const sphere = BoundingSphere.fromPoints(centre)
+      const frame = Transforms.eastNorthUpToFixedFrame(this.toCartesian(plan, { x: 0, y: 0, h: plan.supports[0].ground }))
       this.lifts.push({
         key: input.key,
         kind: input.kind,
         plan,
-        sphere: BoundingSphere.fromPoints(centre),
+        sphere,
+        viewSphere: new BoundingSphere(sphere.center, sphere.radius + VIEW_MARGIN),
+        frame,
+        frameInv: Matrix4.inverseTransformation(frame, new Matrix4()),
       })
       this.visibleKinds.add(input.kind)
     }
@@ -114,16 +172,18 @@ export class Lift3DLayer {
       if (visible) this.visibleKinds.add(k)
       else this.visibleKinds.delete(k)
     }
-    this.lastCheck = 0
+    this.recheck()
   }
 
   setVisible(v: boolean) {
     this.shown = v
     this.root.show = v
+    this.recheck()
   }
 
   destroy() {
     this.viewer.scene.preUpdate.removeEventListener(this.tick)
+    this.viewer.camera.moveEnd.removeEventListener(this.recheck)
     this.viewer.scene.primitives.remove(this.root)
   }
 
@@ -148,9 +208,49 @@ export class Lift3DLayer {
       forwardAxis: Axis.X,
       id: `lift3d:${key}`,
       shadows: ShadowMode.ENABLED,
+      // Cesium otherwise re-renders a light probe around every model as the camera moves
+      // (6–14 ms per model), with no visible difference for these small, simply lit models.
+      environmentMapOptions: { enabled: false },
       // Lift parts are thin: keep them from flickering out of picking at a distance.
       allowPicking: true,
     })
+  }
+
+  private glbCache = new Map<string, Promise<ArrayBuffer>>()
+
+  private glb(name: string) {
+    let p = this.glbCache.get(name)
+    if (!p) {
+      p = fetch(MODEL_URL(name)).then((r) => {
+        if (!r.ok) throw new Error(`${name}: ${r.status}`)
+        return r.arrayBuffer()
+      })
+      this.glbCache.set(name, p)
+    }
+    return p
+  }
+
+  /**
+   * Many copies of one model, drawn as one batch, placed in the lift's own frame. The lift layer
+   * already hides lifts outside the view, so Cesium's own culling is off: it would test against
+   * the bounds of the copies' starting positions, which don't move with the cabins.
+   */
+  private async batch(name: string, b: Built, count: number, transforms?: Matrix4[], customShader?: CustomShader) {
+    const glb = instancedGlb(await this.glb(name), count, transforms, !!customShader)
+    // `gltf` (in-memory glTF) works at runtime but is missing from Cesium's type definitions.
+    // Cesium caches loaded glTF by base path, so each batch needs its own or they'd all share one.
+    return Model.fromGltfAsync({
+      gltf: glb,
+      basePath: `${new URL(MODEL_URL(name), location.href).href}?batch=${++batchSeq}`,
+      modelMatrix: b.frame,
+      forwardAxis: Axis.X,
+      id: `lift3d:${b.key}`,
+      shadows: ShadowMode.ENABLED,
+      environmentMapOptions: { enabled: false },
+      allowPicking: true,
+      cull: false,
+      customShader,
+    } as unknown as Parameters<typeof Model.fromGltfAsync>[0])
   }
 
   private async buildStructure(b: Built) {
@@ -159,19 +259,23 @@ export class Lift3DLayer {
     b.structure = coll
     this.root.add(coll)
     const { spec } = plan
-    // Pylons: a tube scaled to height, and the head with sheaves on top.
-    const parts = plan.supports
-      .filter((p) => !p.station)
-      .flatMap((p) => {
-        const headZ = p.top - 0.5
-        const base = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground - 1 })
-        const scale = new Cartesian3(spec.tube, spec.tube, headZ - (p.ground - 1))
-        return [
-          this.model('pylon-tube', this.placeMatrix(base, p.angle, new Matrix4(), scale), b.key),
-          this.model(spec.head, this.placeMatrix(this.toCartesian(plan, { x: p.x, y: p.y, h: headZ }), p.angle, new Matrix4()), b.key),
-        ]
-      })
-    for (const m of await Promise.all(parts)) coll.add(m)
+    // Pylons: a tube scaled to height, and the head with sheaves on top; one batch each per lift.
+    const tubes: Matrix4[] = []
+    const heads: Matrix4[] = []
+    for (const p of plan.supports) {
+      if (p.station) continue
+      const headZ = p.top - 0.5
+      const base = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground - 1 })
+      const scale = new Cartesian3(spec.tube, spec.tube, headZ - (p.ground - 1))
+      tubes.push(this.local(b, this.placeMatrix(base, p.angle, new Matrix4(), scale)))
+      heads.push(this.local(b, this.placeMatrix(this.toCartesian(plan, { x: p.x, y: p.y, h: headZ }), p.angle, new Matrix4())))
+    }
+    if (tubes.length) {
+      const [t, h] = await Promise.all([this.batch('pylon-tube', b, tubes.length, tubes), this.batch(spec.head, b, heads.length, heads)])
+      coll.add(t)
+      coll.add(h)
+      this.viewer.scene.requestRender()
+    }
     // Cables.
     const lines = new PolylineCollection()
     const material = Material.fromType('Color', { color: CABLE_COLOR })
@@ -186,26 +290,94 @@ export class Lift3DLayer {
     coll.add(lines)
   }
 
+  /** A world placement matrix expressed in the lift's own frame. */
+  private local(b: Built, world: Matrix4) {
+    return Matrix4.multiply(b.frameInv, world, world)
+  }
+
   private async buildCabins(b: Built) {
     const { plan } = b
     const root = new PrimitiveCollection()
     b.cabinRoot = root
     this.root.add(root)
-    const models: Model[] = []
-    let count: number
     if (plan.spec.reversible) {
+      // Two cable cars: two ordinary models, moved from here.
+      const models: Model[] = []
       b.cabins = { models, tracks: [track(plan, 1), track(plan, -1)] }
-      count = 2
-    } else {
-      const loop = cabinLoop(plan)
-      b.cabins = { models, loop }
-      count = Math.max(2, Math.round(loop[loop.length - 1].s / plan.spec.interval))
+      const all = await Promise.all([0, 1].map(() => this.model(plan.spec.model, new Matrix4(), b.key)))
+      for (const m of all) {
+        models.push(m)
+        root.add(m)
+      }
+      this.viewer.scene.requestRender()
+      return
     }
-    const all = await Promise.all(Array.from({ length: count }, () => this.model(plan.spec.model, new Matrix4(), b.key)))
-    for (const m of all) {
-      models.push(m)
-      root.add(m)
+    // Circulating lifts: all cabins in one batch; the graphics card moves each along the loop.
+    const loop = cabinLoop(plan)
+    const total = loop[loop.length - 1].s
+    const count = Math.max(2, Math.round(total / plan.spec.interval))
+    const path = this.pathTexture(b, loop, count)
+    const shader = cabinShader(path, total, count)
+    b.cabins = { models: [], loop, shader, total }
+    // Each cabin starts at its own point on the loop, so Cesium's bounds for the batch cover the
+    // whole lift (it decides near and far from them); the shader takes that start back off.
+    root.add(await this.batch(plan.spec.model, b, count, path.starts.map((c) => Matrix4.fromTranslation(c)), shader))
+    this.viewer.scene.requestRender()
+  }
+
+  /**
+   * The cabin loop sampled at even time steps, in the lift's frame: per step one texel with the
+   * position (east, north, up) and one with the heading's cosine and sine. After those, one texel
+   * per cabin with its starting position (see buildCabins).
+   */
+  private pathTexture(b: Built, loop: PathPoint[], count: number) {
+    const total = loop[loop.length - 1].s
+    const n = Math.min(MAX_PATH_SAMPLES, Math.max(2, Math.ceil(total / PATH_STEP) + 1))
+    const dt = total / (n - 1)
+    const rows = Math.ceil((2 * n + count) / PATH_TEX_WIDTH)
+    const data = new Float32Array(PATH_TEX_WIDTH * rows * 4)
+    const p = this.scratch
+    const c = new Cartesian3()
+    // Converting every sample to globe coordinates is the slow part (up to 16000 per lift). The
+    // difference between the exact position and the plane's own x, y, height changes smoothly
+    // (the Earth's curve and a tiny rotation), so it is computed every few samples and
+    // interpolated in between: well under a centimetre off.
+    const corr = new Float64Array(Math.ceil(n / PATH_EXACT_EVERY + 1) * 3)
+    const exactAt = (k: number, j: number) => {
+      pointAt(loop, Math.min(k, n - 1) * dt, p)
+      Matrix4.multiplyByPoint(b.frameInv, this.toCartesian(b.plan, p, c), c)
+      corr[j * 3] = c.x - p.x
+      corr[j * 3 + 1] = c.y - p.y
+      corr[j * 3 + 2] = c.z - p.h
     }
+    for (let j = 0; j * PATH_EXACT_EVERY < n + PATH_EXACT_EVERY; j++) exactAt(j * PATH_EXACT_EVERY, j)
+    for (let k = 0; k < n; k++) {
+      pointAt(loop, k * dt, p)
+      const j = Math.floor(k / PATH_EXACT_EVERY)
+      const f = (k - j * PATH_EXACT_EVERY) / PATH_EXACT_EVERY
+      const o = k * 8
+      for (let a = 0; a < 3; a++) {
+        const cv = corr[j * 3 + a] + (corr[(j + 1) * 3 + a] - corr[j * 3 + a]) * f
+        data[o + a] = (a === 0 ? p.x : a === 1 ? p.y : p.h) + cv
+      }
+      data[o + 4] = Math.cos(p.angle)
+      data[o + 5] = Math.sin(p.angle)
+    }
+    const starts: Cartesian3[] = []
+    for (let i = 0; i < count; i++) {
+      pointAt(loop, (i * total) / count, p)
+      const start = Matrix4.multiplyByPoint(b.frameInv, this.toCartesian(b.plan, p), new Cartesian3())
+      // Stored as float32 in both places, so the shader takes off exactly what was added.
+      start.x = Math.fround(start.x)
+      start.y = Math.fround(start.y)
+      start.z = Math.fround(start.z)
+      starts.push(start)
+      const o = (2 * n + i) * 4
+      data[o] = start.x
+      data[o + 1] = start.y
+      data[o + 2] = start.z
+    }
+    return { starts, texture: new TextureUniform({ typedArray: data, width: PATH_TEX_WIDTH, height: rows, pixelFormat: PixelFormat.RGBA, pixelDatatype: PixelDatatype.FLOAT, repeat: false, minificationFilter: TextureMinificationFilter.NEAREST, magnificationFilter: TextureMagnificationFilter.NEAREST }), rows, n, dt }
   }
 
   private tick = () => {
@@ -218,33 +390,58 @@ export class Lift3DLayer {
       for (const b of this.lifts) {
         const d = Math.max(0, Cartesian3.distance(camera, b.sphere.center) - b.sphere.radius)
         const on = this.visibleKinds.has(b.kind)
-        const near = on && d < STRUCTURE_RANGE * this.rangeScale
-        if (near && !b.structure) void this.buildStructure(b)
-        if (b.structure) b.structure.show = near
-        const close = on && d < CABIN_RANGE[b.plan.type] * this.rangeScale
-        if (close && !b.cabinRoot) void this.buildCabins(b)
-        if (b.cabinRoot) b.cabinRoot.show = close
+        b.near = on && d < STRUCTURE_RANGE * this.rangeScale
+        b.close = on && d < CABIN_RANGE[b.plan.type] * this.rangeScale
       }
     }
+    // Build what came into range one piece at a time, nearest first: building takes a few
+    // milliseconds each, and many lifts can come into range in the same moment.
+    if (!this.building && this.isSettled()) {
+      let next: { b: Built; cabins: boolean; d: number } | undefined
+      for (const b of this.lifts) {
+        const wantS = b.near && !b.structure
+        const wantC = b.close && !b.cabinRoot
+        if (!wantS && !wantC) continue
+        const d = Cartesian3.distance(camera, b.sphere.center)
+        if (!next || d < next.d) next = { b, cabins: !wantS, d }
+      }
+      if (next) {
+        const { b, cabins } = next
+        this.building = (cabins ? this.buildCabins(b) : this.buildStructure(b)).finally(() => {
+          this.building = undefined
+          const coll = cabins ? b.cabinRoot : b.structure
+          if (coll) this.settling = { coll, frames: 0 }
+          this.viewer.scene.requestRender()
+        })
+      }
+    }
+    // The map only draws on change: keep it drawing while lift pieces are still being set up.
+    if (this.building || this.settling) this.viewer.scene.requestRender()
+    // Lifts outside the view are hidden, so Cesium skips their models entirely (each model costs
+    // processor time every frame, even when it is off screen) and their cabins aren't moved.
+    const cam = this.viewer.camera
+    const cull = cam.frustum.computeCullingVolume(cam.positionWC, cam.directionWC, cam.upWC)
     const t = Date.now() / 1000
     for (const b of this.lifts) {
-      if (!b.cabinRoot?.show || !b.cabins) continue
-      this.animate(b, t)
+      if (!b.structure && !b.cabinRoot) continue
+      const inView = !!(b.near || b.close) && cull.computeVisibility(b.viewSphere) !== Intersect.OUTSIDE
+      if (b.structure) b.structure.show = !!b.near && inView
+      if (b.cabinRoot) b.cabinRoot.show = !!b.close && inView
+      if (b.cabinRoot?.show && b.cabins) this.animate(b, t)
     }
+  }
+
+  /** True while moving cabins are on screen (the map must keep redrawing for them). */
+  get animating() {
+    return this.shown && this.lifts.some((b) => b.cabinRoot?.show)
   }
 
   private animate(b: Built, t: number) {
     const { plan, cabins } = b
     const p = this.scratch
-    if (cabins!.loop) {
-      const loop = cabins!.loop
-      const total = loop[loop.length - 1].s
-      const n = cabins!.models.length
-      cabins!.models.forEach((m, i) => {
-        const s = (((t + (i * total) / n) % total) + total) % total
-        pointAt(loop, s, p)
-        this.placeMatrix(this.toCartesian(plan, p, this.pos), p.angle, m.modelMatrix)
-      })
+    if (cabins!.shader) {
+      const total = cabins!.total!
+      cabins!.shader.setUniform('u_time', ((t % total) + total) % total)
     } else if (cabins!.tracks) {
       // Reversible: wait, travel up (smooth start and stop), wait, travel down.
       const [up, down] = cabins!.tracks
@@ -273,5 +470,64 @@ export class Lift3DLayer {
 }
 
 const scratchM3 = new Matrix3()
+let batchSeq = 0
+
+/** Cabin paths: time step (s), most samples per lift, and texture width (texels). */
+const PATH_STEP = 0.1
+const MAX_PATH_SAMPLES = 16_000
+const PATH_TEX_WIDTH = 2048
+/** Path samples between exact globe conversions (see pathTexture). */
+const PATH_EXACT_EVERY = 32
+
+/**
+ * Moves each cabin of a batch along its lift: cabin i is at time (now + i·loop/count) on the loop,
+ * read from the path texture. Positions are in the lift frame (Z up); the model is glTF (Y up).
+ */
+function cabinShader(path: { texture: TextureUniform; rows: number; n: number; dt: number }, total: number, count: number) {
+  // The per-cabin start positions follow the path samples in the texture.
+  return new CustomShader({
+    uniforms: {
+      u_path: { type: UniformType.SAMPLER_2D, value: path.texture },
+      u_time: { type: UniformType.FLOAT, value: 0 },
+      u_total: { type: UniformType.FLOAT, value: total },
+      u_count: { type: UniformType.FLOAT, value: count },
+      u_dt: { type: UniformType.FLOAT, value: path.dt },
+      u_n: { type: UniformType.FLOAT, value: path.n },
+      u_rows: { type: UniformType.FLOAT, value: path.rows },
+    },
+    varyings: { v_cabinNormalEC: VaryingType.VEC3 },
+    vertexShaderText: /* glsl */ `
+      vec4 cabinTexel(float j) {
+        float row = floor(j / ${PATH_TEX_WIDTH}.0);
+        float column = j - row * ${PATH_TEX_WIDTH}.0;
+        return texture(u_path, (vec2(column, row) + 0.5) / vec2(${PATH_TEX_WIDTH}.0, u_rows));
+      }
+      void vertexMain(VertexInput vsInput, inout czm_modelVertexOutput vsOutput) {
+        float id = float(vsInput.featureIds.instanceFeatureId_0);
+        float s = mod(u_time + id * u_total / u_count, u_total);
+        float f = s / u_dt;
+        float k = min(floor(f), u_n - 2.0);
+        float a = clamp(f - k, 0.0, 1.0);
+        vec3 pos = mix(cabinTexel(2.0 * k).xyz, cabinTexel(2.0 * k + 2.0).xyz, a);
+        vec2 cs = normalize(mix(cabinTexel(2.0 * k + 1.0).xy, cabinTexel(2.0 * k + 3.0).xy, a));
+        vec3 start = cabinTexel(2.0 * u_n + id).xyz;
+        vec3 v = vsOutput.positionMC - vec3(start.x, start.z, -start.y);
+        vec3 c = vec3(v.x, -v.z, v.y);
+        c = vec3(c.x * cs.x - c.y * cs.y, c.x * cs.y + c.y * cs.x, c.z) + pos;
+        vsOutput.positionMC = vec3(c.x, c.z, -c.y);
+        vec3 nm = vsInput.attributes.normalMC;
+        vec3 cn = vec3(nm.x, -nm.z, nm.y);
+        cn = vec3(cn.x * cs.x - cn.y * cs.y, cn.x * cs.y + cn.y * cs.x, cn.z);
+        v_cabinNormalEC = czm_normal * vec3(cn.x, cn.z, -cn.y);
+      }
+    `,
+    fragmentShaderText: /* glsl */ `
+      void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
+        material.normalEC = normalize(v_cabinNormalEC);
+      }
+    `,
+  })
+}
+
 /** Smooth start and stop. */
 const ease = (u: number) => u - Math.sin(2 * Math.PI * u) / (2 * Math.PI)
