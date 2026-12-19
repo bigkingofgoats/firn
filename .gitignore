@@ -25,7 +25,7 @@ dist-ssr
 
 # Copied from node_modules by scripts/copy-cesium.mjs
 public/cesium
-data/
+/data/
 style-tests/*.raw
 
 # Local tool cache
