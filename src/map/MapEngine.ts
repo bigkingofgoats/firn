@@ -6,8 +6,6 @@ import {
   Cartographic,
   CesiumTerrainProvider,
   Cesium3DTileset,
-  ClippingPolygon,
-  ClippingPolygonCollection,
   CustomShader,
   Color,
   ConstantPositionProperty,
@@ -46,8 +44,7 @@ import { criticalFabric } from './criticalMaterial'
 import { ConditionsLayer } from './ConditionsLayer'
 import { LabelLayer } from './LabelLayer'
 import { PerfMeter, runBenchmark, type BenchmarkResult } from './perf'
-import { skipTilesInside } from './tileSkip'
-import { createBuildingShader, createDetailedBuildingShader } from './buildingShader'
+import { createDetailedBuildingShader } from './buildingShader'
 import { createTreeShader } from './treeShader'
 import { SURROUND_NAVY, SURROUND_RECT, surroundVeil } from './surround'
 import type { RegionBulletin } from '../conditions/bulletin'
@@ -79,16 +76,8 @@ const NO_REDRAW = new Set(['destroy', 'boundingSphere', 'routeForEntity', 'infoF
 const READOUT_INTERVAL = 66
 const HOVER_INTERVAL = 100
 
-const BUILDINGS_URL = 'https://3d.geo.admin.ch/ch.swisstopo.swissbuildings3d.3d/v1/tileset.json'
 /** Our own detailed buildings (scripts/buildings/build-tiles.mjs, swissBUILDINGS3D 3.0) inside the app region. */
 const DETAILED_BUILDINGS_URL = import.meta.env.BASE_URL + 'tiles/buildings/tileset.json'
-/**
- * The app region's corners (its LV95 box, lon/lat): our detailed buildings cover exactly this,
- * so swisstopo's buildings are clipped away inside it and kept only in the surroundings.
- */
-const DETAILED_BUILDINGS_AREA = [7.751181, 46.482887, 8.154866, 46.48106, 8.15833, 46.74192, 7.752692, 46.743756]
-/** The largest lon/lat rectangle inside that area, less a small margin (degrees). */
-const DETAILED_BUILDINGS_INNER = Rectangle.fromDegrees(7.752692 + 0.0005, 46.482887 + 0.0005, 8.154866 - 0.0005, 46.74192 - 0.0005)
 const wmts = (layer: string, ext: 'jpeg' | 'png') =>
   `https://wmts.geo.admin.ch/1.0.0/${layer}/default/current/3857/{z}/{x}/{y}.${ext}`
 
@@ -219,7 +208,6 @@ export class MapEngine {
   private pointMarker?: Entity
   private measureSeq = 0
   private readonly labels: LabelLayer
-  private buildings?: Cesium3DTileset
   private detailedBuildings?: Cesium3DTileset
   private detailedShaders = new Map<string, CustomShader>()
   private buildingsOn = true
@@ -231,7 +219,6 @@ export class MapEngine {
   private cliffUniforms?: Record<string, unknown>
   private globeSerial = 0
   private quality: Quality = initialQuality()
-  private buildingShaders = new Map<string, CustomShader>()
   private handler: ScreenSpaceEventHandler
   private destroyed = false
 
@@ -407,7 +394,7 @@ export class MapEngine {
 
     this.labels = new LabelLayer(this.viewer)
     this.renderOnDemand()
-    this.perf = new PerfMeter(this.viewer, () => [this.buildings, this.detailedBuildings, this.trees], () => this.benchmark())
+    this.perf = new PerfMeter(this.viewer, () => [this.detailedBuildings, this.trees], () => this.benchmark())
     this.setQuality(this.quality)
     this.setSunTime(defaultSunTime())
     this.goHome(0)
@@ -435,22 +422,6 @@ export class MapEngine {
 
   private async loadBuildings() {
     try {
-      const tileset = await Cesium3DTileset.fromUrl(BUILDINGS_URL, {
-        maximumScreenSpaceError: 8,
-        // Only the surroundings show these (the region is clipped away), but the shadow pass
-        // ignores the clipping and drew all of them: casting cost ~40 ms a frame in real sun.
-        shadows: ShadowMode.RECEIVE_ONLY,
-        environmentMapOptions: NO_LIGHT_PROBE,
-      })
-      if (this.destroyed) return
-      tileset.maximumScreenSpaceError = QUALITY[this.quality].buildings
-      this.buildings = tileset
-      this.applyBuildingLook()
-      this.viewer.scene.primitives.add(tileset)
-    } catch (err) {
-      console.warn('3D buildings unavailable', err)
-    }
-    try {
       const detailed = await Cesium3DTileset.fromUrl(DETAILED_BUILDINGS_URL, {
         maximumScreenSpaceError: 8,
         shadows: ShadowMode.ENABLED,
@@ -463,17 +434,9 @@ export class MapEngine {
       // Buildings bring their own shaders: compile their picking versions once they show.
       detailed.initialTilesLoaded.addEventListener(this.warmUpPicking)
       this.viewer.scene.primitives.add(detailed)
-      // Only now hide swisstopo's buildings inside the region, so there is never a gap.
-      if (this.buildings) {
-        this.buildings.clippingPolygons = new ClippingPolygonCollection({
-          polygons: [new ClippingPolygon({ positions: Cartesian3.fromDegreesArray(DETAILED_BUILDINGS_AREA) })],
-        })
-        // Don't even load the tiles that the clipping would hide completely.
-        skipTilesInside(this.buildings, DETAILED_BUILDINGS_INNER)
-      }
       this.applyBuildingLook()
     } catch (err) {
-      console.warn('Detailed buildings unavailable, keeping swisstopo buildings', err)
+      console.warn('3D buildings unavailable', err)
     }
   }
 
@@ -529,17 +492,9 @@ export class MapEngine {
    */
   private applyBuildingLook() {
     if (this.trees) this.trees.show = this.treesOn && this.base !== 'aerial'
-    if (!this.buildings) return
     const fixedLight = this.base === 'relief' && !this.sunOn
     const snowy = this.base === 'winter' || (this.base === 'relief' && this.season === 'winter')
     const key = String(fixedLight)
-    let shader = this.buildingShaders.get(key)
-    if (!shader) {
-      shader = createBuildingShader(fixedLight, 'winter')
-      this.buildingShaders.set(key, shader)
-    }
-    shader.setUniform('u_snow', snowy ? 1 : 0)
-    this.buildings.customShader = shader
     if (this.detailedBuildings) {
       let d = this.detailedShaders.get(key)
       if (!d) {
@@ -589,7 +544,6 @@ export class MapEngine {
     const sm = this.viewer.shadowMap
     sm.size = Q.shadowSize
     sm.softShadows = Q.softShadows
-    if (this.buildings) this.buildings.maximumScreenSpaceError = Q.buildings
     if (this.detailedBuildings) this.detailedBuildings.maximumScreenSpaceError = Q.buildings
     if (this.trees) this.trees.maximumScreenSpaceError = Q.trees
     this.lifts.models.rangeScale = Q.liftRange
@@ -618,7 +572,6 @@ export class MapEngine {
 
   setBuildingsVisible(v: boolean) {
     this.buildingsOn = v
-    if (this.buildings) this.buildings.show = v
     if (this.detailedBuildings) this.detailedBuildings.show = v
   }
 
