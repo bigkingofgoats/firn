@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import earcut from 'earcut'
 import sharp from 'sharp'
 import { toWGS84 } from '../relief/common.mjs'
-import { buildSurroundings } from './surroundings.mjs'
+import { buildSurroundings, ground } from './surroundings.mjs'
 
 const OUT = 'public/models/terminal'
 const { buildings } = JSON.parse(fs.readFileSync('data/terminal/buildings.json'))
@@ -24,7 +24,7 @@ const byId = (id) => buildings.find((b) => b.id.endsWith(id))
 const MATERIALS = [
   { name: 'concrete', color: [0.74, 0.73, 0.7], rough: 0.9, metal: 0 },
   { name: 'timber', color: [0.72, 0.53, 0.33], rough: 0.8, metal: 0 },
-  { name: 'glass', color: [0.12, 0.16, 0.2], rough: 0.05, metal: 0.3, alpha: 0.62 }, // see-through, tinted
+  { name: 'glass', color: [0.15, 0.21, 0.26], rough: 0.04, metal: 0.45, alpha: 0.6 }, // see-through, tinted
   { name: 'hallRoof', color: [0.76, 0.77, 0.78], rough: 0.55, metal: 0.1 },
   { name: 'greenRoof', color: [0.29, 0.39, 0.18], rough: 1, metal: 0 },
   { name: 'steel', color: [0.55, 0.57, 0.6], rough: 0.4, metal: 0.8 },
@@ -45,6 +45,10 @@ const MATERIALS = [
   { name: 'canopy', color: [0.62, 0.63, 0.64], rough: 0.6, metal: 0.3, winterColor: [0.9, 0.92, 0.95] },
   { name: 'water', color: [0.24, 0.42, 0.45], rough: 0.12, metal: 0.1, alpha: 0.85 },
   { name: 'snowBank', color: [0.9, 0.92, 0.95], rough: 0.9, metal: 0, winterOnly: true },
+  // High-detail pass (measured sheet, data/terminal/measure)
+  { name: 'paleTimber', color: [0.86, 0.84, 0.79], rough: 0.85, metal: 0 }, // battens painted pale above the lobby
+  { name: 'fascia', color: [0.68, 0.69, 0.7], rough: 0.45, metal: 0.4 }, // roof edge
+  { name: 'lettering', color: [0.05, 0.05, 0.06], rough: 0.6, metal: 0.2 },
 ]
 const M = Object.fromEntries(MATERIALS.map((m, i) => [m.name, i]))
 
@@ -73,6 +77,12 @@ const farParts = MATERIALS.map(() => ({ pos: [], nrm: [], uv: [] }))
 const setFar = (v) => { far = v }
 /** Texture coordinates for a material's triangles, when set (a function of local position). */
 let uvOf = null
+/**
+ * Stage 6: materials with a texture get box-mapped UVs from their position (metres / scale):
+ * U across a face, V up it, so wood grain runs up the battens. Index = texture in the GLB.
+ */
+const TEXTURED = { hallRoof: 0, timber: 1, paleTimber: 1, darkTimber: 1, weatheredTimber: 2, concrete: 3 }
+const TEX_SCALE = { 1: [0.6, 3.0], 2: [0.6, 3.0], 3: [2.4, 1.2] }
 function tri(mat, a, b, c) {
   const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
   let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
@@ -83,6 +93,11 @@ function tri(mat, a, b, c) {
     for (const q of [a, b, c]) {
       p.pos.push(q[0], q[2], -q[1]); p.nrm.push(n[0], n[2], -n[1]) // glTF: Y up
       if (uvOf) p.uv.push(...uvOf(q))
+      else if (TEXTURED[MATERIALS[mat].name] > 0) {
+        const [su, sv] = TEX_SCALE[TEXTURED[MATERIALS[mat].name]]
+        const ax = Math.abs(n[0]), ay = Math.abs(n[1]), az = Math.abs(n[2])
+        p.uv.push(...(az >= ax && az >= ay ? [q[0] / su, q[1] / su] : ax >= ay ? [q[1] / su, q[2] / sv] : [q[0] / su, q[2] / sv]))
+      }
     }
   }
 }
@@ -264,6 +279,7 @@ function vColumns(ring, W, { step, top, skip = () => false }) {
  *  - walkway to the garage: glass between concrete piers;
  *  - garage: slatted timber screen with deck slab edges, concrete where it is buried.
  */
+const RECESS = 2.5 // estimate: how far the lobby glass sits behind the columns (m)
 const BAY_HALF = 9.5 // estimate: half width of the Eiger hall's open cable bay (m)
 const lifts = JSON.parse(fs.readFileSync('public/data/lifts.json')).lifts
 const toLv = ([lon, lat]) => { // inverse of toWGS84 by Newton steps from the frame origin
@@ -319,8 +335,10 @@ function wallPieces(building, ring) {
     }
     for (const [p] of pieces) {
       if (!p) continue
-      const [lo, hi] = bands(p, [942.5])
+      // Measured: open lobby to 942.5 m, a 2 m band of pale-painted battens, natural battens above.
+      const [lo, band, hi] = bands(p, [942.5, 944.5])
       out.push([lo, isEiger && towardRiver ? M.glass : M.concrete, isEiger && towardRiver ? 'colonnade' : null])
+      out.push([band, M.shadow, 'paleFins'])
       out.push([hi, M.shadow, 'fins'])
     }
     return out
@@ -334,18 +352,52 @@ function wallPieces(building, ring) {
 }
 
 /** Detail geometry for one wall piece. */
-function wallDetail(kind, ring) {
+function wallDetail(kind, ring, outer = ring) {
   const n = wallNormal(ring)
   if (!kind || !n) return
   const W = wallFrame(ring, n)
   const uc = W.u(gantryLv)
   const inBay = (u) => Math.abs(u - uc) < BAY_HALF + 0.3
-  if (kind === 'fins') fins(ring, W, { mat: M.timber, step: 0.55, width: 0.12, o0: 0.15, o1: 0.6 })
-  else if (kind === 'frames') frames(ring, W)
+  if (kind === 'paleFins') fins(ring, W, { mat: M.paleTimber, step: 0.55, width: 0.12, o0: 0.15, o1: 0.6 })
+  else if (kind === 'fins') {
+    fins(ring, W, { mat: M.timber, step: 0.55, width: 0.12, o0: 0.15, o1: 0.6 })
+    const zs = ring.map((p) => p[2]), zMin = Math.min(...zs), zMax = Math.max(...zs)
+    // Steel cross-bracing in 7.5 m bays and horizontal rails, seen through the gaps (close crop).
+    for (const u of grid(W.u0, W.u1 - 7.4, 7.5)) {
+      const za = W.zSpan(u + 0.1), zb = W.zSpan(u + 7.4)
+      if (!za || !zb) continue
+      const z0 = Math.max(za[0], zb[0]), z1 = Math.min(za[1], zb[1]) - 0.8
+      if (z1 - z0 < 3) continue
+      const zm = (z0 + z1) / 2
+      for (const [a, b] of [[z0, zm], [zm, z1]]) {
+        beam(M.steel, local(W.at(u + 0.1, 0.08, a)), local(W.at(u + 7.4, 0.08, b)), 0.12)
+        beam(M.steel, local(W.at(u + 7.4, 0.08, a)), local(W.at(u + 0.1, 0.08, b)), 0.12)
+      }
+    }
+    for (const z of grid(zMin + 1, zMax - 1, 3.4, zMin)) {
+      const us = W.uSpan(z)
+      if (us && us[1] - us[0] > 1) wallBox(M.steel, W, us[0], us[1], 0.04, 0.13, z - 0.06, z + 0.06)
+    }
+  }
+  else if (kind === 'frames') frames(ring, W, { step: 1.8, rows: 2.33, width: 0.1, depth: 0.16 })
   else if (kind === 'walkway') frames(ring, W, { step: 4.2, rows: 99, mat: M.concrete, width: 0.5, depth: 0.35 })
-  else if (kind === 'colonnade') { frames(ring, W, { step: 2 }); vColumns(ring, W, { step: 7.5, top: 942.5, skip: inBay }) }
+  else if (kind === 'colonnade') {
+    // Glass set back behind the columns, under a timber soffit (photos 2, 7, 8).
+    frames(ring, W, { step: 1.8, rows: 2.3 })
+    const Wo = wallFrame(outer, n), uco = Wo.u(gantryLv)
+    vColumns(outer, Wo, { step: 7.5, top: 942.5, skip: (u) => Math.abs(u - uco) < BAY_HALF + 0.3 })
+    const us = Wo.uSpan(942.3)
+    if (us) {
+      polygon(M.timber, [Wo.at(us[0], 0, 942.48), Wo.at(us[1], 0, 942.48), Wo.at(us[1], -RECESS, 942.48), Wo.at(us[0], -RECESS, 942.48)].map(local))
+      for (let k = us[1] - us[0] > 0 ? 0 : 1; k < 2; k++) { // end walls of the recess
+        const u = k ? us[1] : us[0], zz = Wo.zSpan(k ? u - 0.05 : u + 0.05)
+        if (zz) polygon(M.concrete, [Wo.at(u, 0, zz[0]), Wo.at(u, -RECESS, zz[0]), Wo.at(u, -RECESS, 942.48), Wo.at(u, 0, 942.48)].map(local))
+      }
+    }
+  }
   else if (kind === 'screen') {
-    fins(ring, W, { mat: M.weatheredTimber, step: 0.4, width: 0.07, o0: 0.4, o1: 0.55 })
+    // Battens in groups with open gaps between (photo 6): 2.4 m openings every 7.2 m.
+    fins(ring, W, { mat: M.weatheredTimber, step: 0.4, width: 0.09, o0: 0.4, o1: 0.6, skip: (u) => ((u % 7.2) + 7.2) % 7.2 < 2.4 })
     for (const z of [940.9, 943.8, 946.7]) { // deck slab edges (estimate: 2.9 m storeys)
       const us = W.uSpan(z)
       if (us && us[1] - us[0] > 1) wallBox(M.concrete, W, us[0], us[1], 0, 0.35, z - 0.18, z + 0.18)
@@ -398,14 +450,126 @@ for (const id of [TERMINAL, GARAGE]) {
     } else {
       for (const [piece, mat, kind] of wallPieces(id, ring)) {
         if (!piece) continue
-        polygon(mat, piece.map(local))
-        wallDetail(kind, piece)
-        // Inner face of solid walls, 0.25 m in, in shade (glass stays see-through).
         const wn = wallNormal(piece)
+        const drawn = kind === 'colonnade' && wn ? piece.map(([e, n, z]) => [e - wn[0] * RECESS, n - wn[1] * RECESS, z]) : piece
+        polygon(mat, drawn.map(local))
+        wallDetail(kind, drawn, piece)
+        // Inner face of solid walls, 0.25 m in, in shade (glass stays see-through).
         if (id === TERMINAL && wn && mat !== M.glass) polygon(M.interior, piece.map(([e, n, z]) => local([e - wn[0] * 0.25, n - wn[1] * 0.25, z])))
       }
     }
   }
+}
+
+// ── Stage 4: green-roof edges and roof vents ──────────────────────────────────────────
+
+{
+  // A light metal coping along every outer edge of the green roofs (edges no other green roof
+  // shares), 0.35 m high.
+  const rings = [], hallRings = []
+  for (const id of [TERMINAL, GARAGE]) for (const sfc of byId(id).surfaces) {
+    if (sfc.type !== 'roof') continue
+    let r = sfc.ring
+    if (r.length > 3 && r[0].every((v, i) => Math.abs(v - r.at(-1)[i]) < 1e-6)) r = r.slice(0, -1)
+    if (roofMaterial(id, r) === M.greenRoof) rings.push(r)
+    if (roofMaterial(id, r) === M.hallRoof) hallRings.push(r)
+  }
+  // Hall roofs: a deeper light metal edge (0.6 m) along their outer edges, following the folds.
+  {
+    const key2 = (p) => p[0].toFixed(1) + ',' + p[1].toFixed(1)
+    const cnt = new Map()
+    for (const r of hallRings) r.forEach((p, i) => { const q = r[(i + 1) % r.length], k = [key2(p), key2(q)].sort().join('|'); cnt.set(k, (cnt.get(k) || 0) + 1) })
+    for (const r of hallRings) r.forEach((p, i) => {
+      const q = r[(i + 1) % r.length]
+      if (cnt.get([key2(p), key2(q)].sort().join('|')) > 1 || Math.hypot(q[0] - p[0], q[1] - p[1]) < 0.3) return
+      beam(M.fascia, local([p[0], p[1], p[2] - 0.22]), local([q[0], q[1], q[2] - 0.22]), 0.6)
+    })
+  }
+  const key = (p) => p[0].toFixed(1) + ',' + p[1].toFixed(1)
+  const count = new Map()
+  for (const r of rings) r.forEach((p, i) => { const q = r[(i + 1) % r.length], k = [key(p), key(q)].sort().join('|'); count.set(k, (count.get(k) || 0) + 1) })
+  let edges = 0
+  for (const r of rings) r.forEach((p, i) => {
+    const q = r[(i + 1) % r.length]
+    if (count.get([key(p), key(q)].sort().join('|')) > 1 || Math.hypot(q[0] - p[0], q[1] - p[1]) < 0.3) return
+    beam(M.fascia, local([p[0], p[1], p[2] + 0.15]), local([q[0], q[1], q[2] + 0.15]), 0.32)
+    edges++
+  })
+  // Two round vents on the concourse roof by the Eiger hall (aerial photo).
+  for (const [e, n] of [[2644474.8, 1163872.2], [2644477.3, 1163873.6]]) {
+    const z = 949.45, ring = (zz, r) => Array.from({ length: 10 }, (_, i) => { const a = (i / 10) * 2 * Math.PI; return local([e + Math.cos(a) * r, n + Math.sin(a) * r, zz]) })
+    const lo = ring(z, 0.45), hi = ring(z + 0.9, 0.45)
+    for (let i = 0; i < 10; i++) { const j = (i + 1) % 10; tri(M.steel, lo[i], lo[j], hi[j]); tri(M.steel, lo[i], hi[j], hi[i]) }
+    polygon(M.steel, ring(z + 1.0, 0.55))
+  }
+  console.log('green roof coping:', edges, 'edges')
+}
+
+// ── TERMINAL lettering: plain block letters, no logos (photos 6, 8) ─────────────────────
+
+const LT = 0.2
+const Rq = (x0, y0, x1, y1) => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+const GLYPHS = {
+  T: { w: 0.7, p: [Rq(0, 1 - LT, 0.7, 1), Rq(0.35 - LT / 2, 0, 0.35 + LT / 2, 1 - LT)] },
+  E: { w: 0.55, p: [Rq(0, 0, LT, 1), Rq(0, 1 - LT, 0.55, 1), Rq(0, 0.5 - LT / 2, 0.5, 0.5 + LT / 2), Rq(0, 0, 0.55, LT)] },
+  R: { w: 0.62, p: [Rq(0, 0, LT, 1), Rq(0, 1 - LT, 0.56, 1), Rq(0, 0.45, 0.56, 0.45 + LT), Rq(0.62 - LT, 0.5, 0.62, 0.95), [[0.25, 0.45], [0.25 + LT * 1.2, 0.45], [0.62, 0], [0.62 - LT * 1.2, 0]]] },
+  M: { w: 0.82, p: [Rq(0, 0, LT, 1), Rq(0.82 - LT, 0, 0.82, 1), [[0, 1], [LT * 1.2, 1], [0.41 + LT * 0.6, 0.3], [0.41 - LT * 0.6, 0.3]], [[0.82 - LT * 1.2, 1], [0.82, 1], [0.41 + LT * 0.6, 0.3], [0.41 - LT * 0.6, 0.3]]] },
+  I: { w: LT, p: [Rq(0, 0, LT, 1)] },
+  N: { w: 0.66, p: [Rq(0, 0, LT, 1), Rq(0.66 - LT, 0, 0.66, 1), [[0, 1], [LT * 1.15, 1], [0.66, 0], [0.66 - LT * 1.15, 0]]] },
+  A: { w: 0.7, p: [[[0, 0], [LT * 1.1, 0], [0.35 + LT * 0.55, 1], [0.35 - LT * 0.55, 1]], [[0.7 - LT * 1.1, 0], [0.7, 0], [0.35 + LT * 0.55, 1], [0.35 - LT * 0.55, 1]], Rq(0.16, 0.25, 0.54, 0.25 + LT * 0.9)] },
+  L: { w: 0.52, p: [Rq(0, 0, LT, 1), Rq(0, 0, 0.52, LT)] },
+}
+/** Writes text as extruded letters on a wall: left end at u0, baseline z0, height h. */
+export function lettering(W, text, u0, z0, h, o0, o1) {
+  let x = u0
+  for (const ch of text) {
+    const g = GLYPHS[ch]
+    for (const poly of g.p) {
+      const pt = (o) => poly.map(([a, b]) => local(W.at(x + a * h, o, z0 + b * h)))
+      const fr = pt(o1), bk = pt(o0)
+      polygon(M.lettering, fr); polygon(M.lettering, bk)
+      for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; tri(M.lettering, bk[i], bk[j], fr[j]); tri(M.lettering, bk[i], fr[j], fr[i]) }
+    }
+    x += (g.w + 0.12) * h
+  }
+  return x - 0.12 * h
+}
+const textWidth = (text, h) => [...text].reduce((s, ch) => s + (GLYPHS[ch].w + 0.12) * h, -0.12 * h)
+{
+  // Eiger hall, the face towards the forecourt (facing about 121°): letters on the battens,
+  // right-aligned, standing on the pale band.
+  let best = null
+  for (const sfc of byId(TERMINAL).surfaces) {
+    if (sfc.type !== 'wall') continue
+    const r = sfc.ring, n = wallNormal(r)
+    if (!n) continue
+    const ce = r.reduce((a, p) => a + p[0], 0) / r.length, cn = r.reduce((a, p) => a + p[1], 0) / r.length
+    const facing = ((Math.atan2(n[0], n[1]) * 180) / Math.PI + 360) % 360
+    if (!inRect(eiger, ce, cn, 1.5) || Math.abs(facing - eiger.bearingDeg) > 25) continue
+    const W = wallFrame(r, n), span = W.uSpan(950)
+    if (span && (!best || span[1] - span[0] > best.span[1] - best.span[0])) best = { W, span }
+  }
+  if (best) {
+    const h = 4.0 // estimate from photos 5 and 8: the lower third of the battens
+    const end = lettering(best.W, 'TERMINAL', best.span[1] - 2.5 - textWidth('TERMINAL', h), 944.8, h, 0.6, 0.85)
+    console.log('lettering: hall face, ends', (best.span[1] - end).toFixed(1), 'm from the corner')
+  } else console.log('lettering: no hall face found')
+  // Garage, street side (facing about 28°): right-aligned near the hall end, on the screen.
+  let gbest = null
+  for (const sfc of byId(GARAGE).surfaces) {
+    if (sfc.type !== 'wall') continue
+    const n = wallNormal(sfc.ring)
+    if (!n) continue
+    const facing = ((Math.atan2(n[0], n[1]) * 180) / Math.PI + 360) % 360
+    if (Math.abs(((facing - (RIVER_FACING - 180) + 540) % 360) - 180) > 30) continue
+    const W = wallFrame(sfc.ring, n), span = W.uSpan(946.5)
+    if (span && (!gbest || span[1] - span[0] > gbest.span[1] - gbest.span[0])) gbest = { W, span }
+  }
+  if (gbest) {
+    const h = 2.4 // estimate from photo 6
+    lettering(gbest.W, 'TERMINAL', gbest.span[1] - 5 - textWidth('TERMINAL', h), 944.4, h, 0.6, 0.8)
+    console.log('lettering: garage face', (gbest.span[1] - gbest.span[0]).toFixed(0), 'm long')
+  } else console.log('lettering: no garage face found')
 }
 
 far = false
@@ -498,6 +662,7 @@ for (const b of BAYS) {
 }
 
 far = true
+const eigerRect = () => plan.terminal.eigerExpressHall
 // ── Eiger Express gantry (estimate: photos show a steel lattice portal on the riverbank) ──
 
 {
@@ -537,6 +702,47 @@ far = true
   // Cantilevered sheave beams reaching out along the line on both sides.
   for (const a of [-1, 1]) beam(M.steel, P(a * 0.75, -2.2, topHalfW, topHalfD, H + 0.6), P(a * 0.75, 2.2, topHalfW, topHalfD, H + 0.6), 0.9)
   console.log('gantry at', ge.toFixed(1), gn.toFixed(1), 'top', (plan.groundPoints['Eiger cable gantry'].z + H).toFixed(1))
+
+  // ── Stage 3: the sloping rope-exit booms (photos 3, 5, 8) ──
+  // Two lattice girders, one per pair of track ropes, run from inside the bay up over the gantry
+  // and on beyond it, rising with the ropes. Walkways with railings run along their tops.
+  const ga = rad(90 - eigerRect().bearingDeg)
+  const vOf = (e, n) => -(e - eigerRect().centreLV95[0]) * Math.sin(ga) + (n - eigerRect().centreLV95[1]) * Math.cos(ga)
+  const tv = -t[0] * Math.sin(ga) + t[1] * Math.cos(ga)
+  const uFacade = (-eigerRect().width / 2 - vOf(ge, gn)) / tv // along the line from the gantry; negative = towards the hall
+  const zTop = plan.groundPoints['Eiger cable gantry'].z + H + 0.9 - H0
+  const uIn = uFacade - 4, zIn = 951 - H0 // estimate: booms leave the bay high and rise at about 30°
+  const k = (zTop - zIn) / (0 - uIn)
+  const uOut = 15 // aerial: the lattice reaches about 20 m out from the facade
+  const Q = (u, v, dz = 0) => [g[0] + u * t[0] + v * s[0], g[1] + u * t[1] + v * s[1], zIn + (u - uIn) * k + dz]
+  const DEPTH = 2.2, HALF = 0.8
+  for (const side of [-1, 1]) {
+    const v0 = side * 2.2
+    const chords = [[-HALF, 0], [HALF, 0], [-HALF, -DEPTH], [HALF, -DEPTH]]
+    for (const [dv, dz] of chords) beam(M.steel, Q(uIn, v0 + dv, dz), Q(uOut, v0 + dv, dz), 0.22)
+    const n = Math.round((uOut - uIn) / 3)
+    for (let i = 0; i <= n; i++) {
+      const u = uIn + ((uOut - uIn) * i) / n, u2 = uIn + ((uOut - uIn) * (i + 1)) / n
+      for (const dv of [-HALF, HALF]) {
+        beam(M.steel, Q(u, v0 + dv, 0), Q(u, v0 + dv, -DEPTH), 0.14)
+        if (i < n) beam(M.steel, Q(u, v0 + dv, (i % 2 ? 0 : -DEPTH)), Q(u2, v0 + dv, (i % 2 ? -DEPTH : 0)), 0.12)
+      }
+      beam(M.steel, Q(u, v0 - HALF, 0), Q(u, v0 + HALF, 0), 0.12)
+      beam(M.steel, Q(u, v0 - HALF, -DEPTH), Q(u, v0 + HALF, -DEPTH), 0.12)
+      // Rope saddle every other panel: a dark block on the top chord.
+      if (i % 2 === 0 && i < n) box(M.machine, [Q(u - 0.6, v0 - 0.5, 0), Q(u + 0.6, v0 - 0.5, 0), Q(u + 0.6, v0 + 0.5, 0), Q(u - 0.6, v0 + 0.5, 0), Q(u - 0.6, v0 - 0.5, 0.7), Q(u + 0.6, v0 - 0.5, 0.7), Q(u + 0.6, v0 + 0.5, 0.7), Q(u - 0.6, v0 + 0.5, 0.7)])
+    }
+    // Walkway grating on the outer side, with posts and a handrail.
+    const vw = v0 + side * (HALF + 0.45)
+    box(M.frame, [Q(uIn, vw - 0.45, -0.05), Q(uOut, vw - 0.45, -0.05), Q(uOut, vw + 0.45, -0.05), Q(uIn, vw + 0.45, -0.05), Q(uIn, vw - 0.45, 0.02), Q(uOut, vw - 0.45, 0.02), Q(uOut, vw + 0.45, 0.02), Q(uIn, vw + 0.45, 0.02)])
+    const vr = vw + side * 0.45
+    for (let u = uIn; u <= uOut + 0.01; u += 1.5) beam(M.steel, Q(u, vr, 0), Q(u, vr, 1.1), 0.05)
+    beam(M.steel, Q(uIn, vr, 1.1), Q(uOut, vr, 1.1), 0.06)
+    beam(M.steel, Q(uIn, vr, 0.55), Q(uOut, vr, 0.55), 0.04)
+  }
+  // Cross-ties between the two booms every 6 m.
+  for (let u = uIn + 1.5; u < uOut; u += 6) for (const dz of [0, -DEPTH]) beam(M.steel, Q(u, -2.2 + HALF, dz), Q(u, 2.2 - HALF, dz), 0.16)
+  console.log('booms: facade at', uFacade.toFixed(1), 'm, slope', ((Math.atan(k) * 180) / Math.PI).toFixed(1) + '°')
 }
 
 // ── Wooden footbridge over the Schwarze Lütschine (swissTLM3D path line) ─────────────────
@@ -564,6 +770,102 @@ far = true
   console.log('footbridge', L.toFixed(1), 'm')
 }
 
+// ── Stage 5: walkway bridge to the garage, its stair and the bus stop (photo 7) ─────────
+
+{
+  const R = lowRoof, L = R.length / 2, HW = R.width / 2
+  const Q = (u, v, z) => local([...rectPt(R, u, v), z])
+  const slab = (mat, u0, u1, v0, v1, z0, z1) => box(mat, [Q(u0, v0, z0), Q(u1, v0, z0), Q(u1, v1, z0), Q(u0, v1, z0), Q(u0, v0, z1), Q(u1, v0, z1), Q(u1, v1, z1), Q(u0, v1, z1)])
+  const BASE = 944.0, GL0 = 945.0, GL1 = 947.2, TOP = 947.9
+  const uA = -L + 1, uB = L // the hall end is inside the concourse; the bridge starts just outside it
+  // Deck, slatted soffit underneath, dark fascia bands above and below the glass.
+  slab(M.concrete, uA, uB, -HW, HW, BASE, WALKWAY_FLOOR)
+  for (let v = -HW + 0.15; v < HW; v += 0.3) slab(M.darkTimber, uA, uB, v - 0.06, v + 0.06, BASE - 0.12, BASE - 0.02)
+  for (const sd of [-1, 1]) {
+    const v0 = sd * HW
+    slab(M.frame, uA, uB, v0 - 0.08, v0 + 0.08, BASE - 0.1, GL0)
+    slab(M.frame, uA, uB, v0 - 0.08, v0 + 0.08, GL1, TOP)
+    polygon(M.glass, [Q(uA, v0, GL0), Q(uB, v0, GL0), Q(uB, v0, GL1), Q(uA, v0, GL1)])
+    // Mullions every 3 m and a Warren truss of steel diagonals just inside the glass.
+    for (let u = uA; u <= uB + 0.01; u += 3) slab(M.frame, u - 0.05, u + 0.05, v0 - 0.06, v0 + 0.06, GL0, GL1)
+    const vi = v0 - sd * 0.35
+    for (let u = uA, k = 0; u + 3 <= uB + 0.01; u += 3, k++) beam(M.steel, Q(u, vi, k % 2 ? GL1 : GL0), Q(u + 3, vi, k % 2 ? GL0 : GL1), 0.18)
+    beam(M.steel, Q(uA, vi, GL1), Q(uB, vi, GL1), 0.2)
+    beam(M.steel, Q(uA, vi, GL0), Q(uB, vi, GL0), 0.2)
+  }
+  // Glass end wall at the garage.
+  polygon(M.glass, [Q(uB, -HW, GL0), Q(uB, HW, GL0), Q(uB, HW, GL1), Q(uB, -HW, GL1)])
+  // Steel stair down to the bus stop on the forecourt side: two flights and a landing.
+  const vS = -HW - 1.0, WS = 0.8 // centre line and half width (estimate 1.6 m wide)
+  const zTopS = WALKWAY_FLOOR, uTop = -2
+  const gz = ground(...rectPt(R, uTop + 11, vS))
+  const rise = zTopS - gz, nSteps = Math.round(rise / 0.175), stepH = rise / nSteps, go = 0.28
+  const half = Math.ceil(nSteps / 2), land = 1.6
+  let u = uTop, z = zTopS
+  const treads = []
+  for (let k = 0; k < nSteps; k++) {
+    if (k === half) { treads.push([u, u + land, z]); u += land }
+    treads.push([u, u + go, z - stepH]); u += go; z -= stepH
+  }
+  for (const [u0, u1, zz] of treads) slab(M.frame, u0, u1, vS - WS, vS + WS, zz - 0.05, zz)
+  const zAt = (uu) => { const t2 = treads.find(([a, b]) => uu >= a && uu <= b); return t2 ? t2[2] : uu < uTop ? zTopS : gz }
+  for (const sd of [-1, 1]) {
+    const vv = vS + sd * (WS + 0.05)
+    beam(M.steel, Q(uTop, vv, zTopS - 0.2), Q(u, vv, gz - 0.1), 0.28) // stringer
+    for (let uu = uTop + 0.2; uu < u; uu += 1.4) beam(M.steel, Q(uu, vv, zAt(uu)), Q(uu, vv, zAt(uu) + 1.0), 0.05)
+    beam(M.steel, Q(uTop, vv, zTopS + 1.0), Q(u, vv, gz + 1.0), 0.06) // handrail
+  }
+  const uL = treads[half][0] + land / 2
+  beam(M.steel, Q(uL, vS, gz), Q(uL, vS, zAt(uL) - 0.05), 0.3) // landing post
+  // Bus stop: a bench and a sign post on the forecourt by the stair foot.
+  const ub = u + 2.5, gb = ground(...rectPt(R, ub, vS - 1.5))
+  slab(M.darkTimber, ub, ub + 3, vS - 1.8, vS - 1.4, gb + 0.42, gb + 0.48)
+  for (const uu of [ub + 0.3, ub + 2.7]) slab(M.steel, uu - 0.05, uu + 0.05, vS - 1.75, vS - 1.45, gb, gb + 0.42)
+  beam(M.steel, Q(ub + 4, vS - 1.6, gb), Q(ub + 4, vS - 1.6, gb + 2.6), 0.08)
+  slab(M.frame, ub + 3.7, ub + 4.3, vS - 1.65, vS - 1.55, gb + 2.0, gb + 2.6)
+  console.log('walkway', (uB - uA).toFixed(1), 'm; stair', nSteps, 'steps, foot at', gz.toFixed(1))
+}
+
+// ── Stage 7: the ski run into the Terminal along the river, its fences, forecourt benches ──
+
+{
+  // Photos 4–7: the run comes down between the river and the garage's river side, fenced on both
+  // sides with weathered slatted fences (about 1.2 m), and ends on the forecourt by the Eiger hall.
+  const GR = plan.parkingGarage.roof
+  const V = -GR.width / 2 - 5.5, HALF_RUN = 3.6 // centre line 5.5 m off the garage face (estimate)
+  const at = (u, v, dz) => { const [e, n] = rectPt(GR, u, v); return local([e, n, ground(e, n) + dz]) }
+  const U0 = 60, U1 = -58, STEP = 2
+  // Snow surface of the run (winter files only), lifted a little above the ground.
+  for (let u = U0; u > U1; u -= STEP) {
+    const u2 = Math.max(u - STEP, U1)
+    for (const [v0, v1] of [[V - HALF_RUN, V], [V, V + HALF_RUN]]) {
+      const q = [at(u, v0, 0.3), at(u2, v0, 0.3), at(u2, v1, 0.3), at(u, v1, 0.3)]
+      tri(M.snowBank, q[0], q[1], q[2]); tri(M.snowBank, q[0], q[2], q[3])
+    }
+  }
+  // Fences: posts every 2.5 m, three rails; small detail, so the near model only.
+  setFar(false)
+  for (const sd of [-1, 1]) {
+    const vf = V + sd * (HALF_RUN + 0.4)
+    let prev = null
+    for (let u = U0; u >= U1 - 0.01; u -= 2.5) {
+      beam(M.weatheredTimber, at(u, vf, -0.2), at(u, vf, 1.25), 0.13)
+      if (prev !== null) for (const h of [0.35, 0.72, 1.1]) beam(M.weatheredTimber, at(prev, vf, h), at(u, vf, h), sd > 0 ? 0.09 : 0.11)
+      prev = u
+    }
+  }
+  // Benches on the forecourt along the Eiger hall's east face.
+  const ER = plan.terminal.eigerExpressHall
+  for (const v of [-14, -6, 6]) {
+    const [e, n] = rectPt(ER, ER.length / 2 + 4, v), z = ground(e, n)
+    const B = (du, dv, dz) => { const [e2, n2] = rectPt(ER, ER.length / 2 + 4 + du, v + dv); return local([e2, n2, z + dz]) }
+    box(M.darkTimber, [B(-0.25, -1, 0.42), B(0.25, -1, 0.42), B(0.25, 1, 0.42), B(-0.25, 1, 0.42), B(-0.25, -1, 0.48), B(0.25, -1, 0.48), B(0.25, 1, 0.48), B(-0.25, 1, 0.48)])
+    for (const dv of [-0.8, 0.8]) box(M.concrete, [B(-0.2, dv - 0.1, 0), B(0.2, dv - 0.1, 0), B(0.2, dv + 0.1, 0), B(-0.2, dv + 0.1, 0), B(-0.2, dv - 0.1, 0.42), B(0.2, dv - 0.1, 0.42), B(0.2, dv + 0.1, 0.42), B(-0.2, dv + 0.1, 0.42)])
+  }
+  setFar(true)
+  console.log('ski run', U0 - U1, 'm with fences')
+}
+
 const sur = buildSurroundings({ tri, box, beam, local, M, setFar })
 far = true
 console.log('surroundings:', sur.lamps, 'lamps')
@@ -578,6 +880,30 @@ for (let y = 0; y < T; y++) for (let x = 0; x < T; x++) {
   px.fill(v, (y * T + x) * 3, (y * T + x) * 3 + 3)
 }
 const png = await sharp(px, { raw: { width: T, height: T, channels: 3 } }).png().toBuffer()
+/** Tileable grey textures (the material colour tints them): wood grain and board-marked concrete. */
+async function greyTexture(size, fn) {
+  const b = Buffer.alloc(size * size * 3)
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) b.fill(Math.max(0, Math.min(255, Math.round(fn(x, y) * 255))), (y * size + x) * 3, (y * size + x) * 3 + 3)
+  return sharp(b, { raw: { width: size, height: size, channels: 3 } }).png().toBuffer()
+}
+let seed = 7
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+const colJitter = Array.from({ length: 128 }, rnd), colJitter2 = Array.from({ length: 128 }, rnd)
+const TAU = 2 * Math.PI
+const wood = (warm) => (x, y) => {
+  const fx = x / 128, fy = y / 128
+  const grain = Math.sin(TAU * (fx * 9 + 0.35 * Math.sin(TAU * (fy * 2 + fx))))
+  const fine = colJitter[x] * 0.06 + colJitter2[(x + Math.floor(fy * 4) * 31) % 128] * 0.04
+  const knot = Math.exp(-(((fx - 0.3) * 128) ** 2 + ((fy - 0.6) * 40) ** 2) / 40) * 0.25
+  return (warm ? 0.86 : 0.9) + grain * (warm ? 0.06 : 0.04) + fine - knot - (warm ? 0 : 0.04 * Math.sin(TAU * fy * 3) ** 2)
+}
+const concrete = (x, y) => {
+  const fx = x / 128, fy = y / 128
+  const cloud = 0.03 * Math.sin(TAU * (fx * 2 + fy)) + 0.025 * Math.sin(TAU * (fx * 5 - fy * 3)) + 0.02 * Math.sin(TAU * (fy * 7 + fx * 2))
+  const edge = x < 1 || y < 1 ? -0.1 : 0 // formwork joints (one panel per tile)
+  return 0.94 + cloud + (colJitter[(x * 7 + y * 13) % 128] - 0.5) * 0.05 + edge
+}
+const TEXTURE_PNGS = [png, await greyTexture(128, wood(true)), await greyTexture(128, wood(false)), await greyTexture(128, concrete)]
 
 /** Buffers, accessors and primitives for one set of parts. */
 function assemble(src) {
@@ -603,8 +929,10 @@ src.forEach((p, i) => {
   nTri += n / 3
 })
 const pngView = views.length
-views.push({ buffer: 0, byteOffset: offset, byteLength: png.length })
-chunks.push(png, Buffer.alloc((4 - (png.length % 4)) % 4)); offset += png.length + ((4 - (png.length % 4)) % 4)
+for (const im of TEXTURE_PNGS) {
+  views.push({ buffer: 0, byteOffset: offset, byteLength: im.length })
+  chunks.push(im, Buffer.alloc((4 - (im.length % 4)) % 4)); offset += im.length + ((4 - (im.length % 4)) % 4)
+}
 return { chunks, views, accessors, prims, offset, nTri, pngView }
 }
 
@@ -626,11 +954,13 @@ function writeGlb(file, winter, { chunks, views, accessors, prims, offset, pngVi
         ? { baseColorFactor: [...SNOW, 1], metallicFactor: 0, roughnessFactor: 0.9 }
         : i === M.hallRoof
           ? { baseColorTexture: { index: 0 }, metallicFactor: m.metal, roughnessFactor: m.rough }
-          : { baseColorFactor: [...m.color, m.alpha ?? 1], metallicFactor: m.metal, roughnessFactor: m.rough },
+          : TEXTURED[m.name] > 0
+            ? { baseColorFactor: [...(winter && m.winterColor ? m.winterColor : m.color), 1], baseColorTexture: { index: TEXTURED[m.name] }, metallicFactor: m.metal, roughnessFactor: m.rough }
+            : { baseColorFactor: [...m.color, m.alpha ?? 1], metallicFactor: m.metal, roughnessFactor: m.rough },
     })),
-    images: [{ bufferView: pngView, mimeType: 'image/png' }],
+    images: TEXTURE_PNGS.map((_, k) => ({ bufferView: pngView + k, mimeType: 'image/png' })),
     samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 }],
-    textures: [{ sampler: 0, source: 0 }],
+    textures: TEXTURE_PNGS.map((_, k) => ({ sampler: 0, source: k })),
     accessors, bufferViews: views, buffers: [{ byteLength: offset }],
   }
   let json = Buffer.from(JSON.stringify(gltf))
@@ -669,6 +999,6 @@ const clip = floorRings.map((r) => r.map(([e, n]) => { const g = toWGS84(e, n); 
 // Where the live terrain shader cuts the ground away: the two halls and the walkway, just inside
 // their walls, as corner lists (lon, lat). Rectangles, not a texture: the globe has no spare
 // texture unit for one more image.
-const holeRects = [...halls, lowRoof].map((r) => rectRing(r, 0.3, 0).map(([e, n]) => { const g = toWGS84(e, n); return [+g.lon.toFixed(8), +g.lat.toFixed(8)] }))
+const holeRects = halls.map((r) => rectRing(r, 0.3, 0).map(([e, n]) => { const g = toWGS84(e, n); return [+g.lon.toFixed(8), +g.lat.toFixed(8)] }))
 fs.writeFileSync(`${OUT}/terminal.json`, JSON.stringify({ lon: C.lon, lat: C.lat, height: H0, buildings: [TERMINAL, GARAGE], clip, holeRects }))
 console.log('triangles: near', near.nTri, 'far', farAsm.nTri)
