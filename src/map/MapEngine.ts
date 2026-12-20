@@ -27,6 +27,10 @@ import {
   SunLight,
   DirectionalLight,
   Matrix4,
+  Model,
+  ClippingPolygon,
+  ClippingPolygonCollection,
+  Axis,
   Transforms,
   UrlTemplateImageryProvider,
   Viewer,
@@ -64,6 +68,15 @@ const QUALITY: Record<Quality, { msaa: number; terrain: number; buildings: numbe
  * without it, so it is off.
  */
 const NO_LIGHT_PROBE = { enabled: false }
+
+/** The Terminal model's versions: detailed (near) and light (far), each in summer and winter. */
+type TerminalVariant = 'summer' | 'winter' | 'far-summer' | 'far-winter'
+const TERMINAL_FILES: Record<TerminalVariant, string> = {
+  summer: 'terminal.glb',
+  winter: 'terminal-winter.glb',
+  'far-summer': 'terminal-far.glb',
+  'far-winter': 'terminal-far-winter.glb',
+}
 
 /** Per-frame time (ms) for preparing loaded terrain and map tiles: while moving, and when still. */
 const LOAD_SLICE_MOVING = 3
@@ -209,6 +222,14 @@ export class MapEngine {
   private measureSeq = 0
   private readonly labels: LabelLayer
   private detailedBuildings?: Cesium3DTileset
+  /** The hand-built Grindelwald Terminal (scripts/terminal), in place of its tiled building: a summer and a snowy-roof version. */
+  private terminal: Partial<Record<TerminalVariant, Model>> = {}
+  /** Where the Terminal stands (for the near/far switch) and whether the camera is close. */
+  private terminalAt?: Cartesian3
+  private terminalNear = false
+  private terminalLoading = new Set<string>()
+  private terminalSnowy = true
+  private terminalClip?: ClippingPolygonCollection
   private detailedShaders = new Map<string, CustomShader>()
   private buildingsOn = true
   private trees?: Cesium3DTileset
@@ -360,6 +381,7 @@ export class MapEngine {
     scene.preRender.addEventListener(this.syncCliffs)
     this.viewer.camera.percentageChanged = 0.001
     this.viewer.camera.changed.addEventListener(this.emitCamera)
+    this.viewer.camera.changed.addEventListener(this.checkTerminalDistance)
 
     // Hide Cesium's own credit box; we show our own attribution.
     ;(this.viewer.cesiumWidget.creditContainer as HTMLElement).style.display = 'none'
@@ -438,6 +460,81 @@ export class MapEngine {
     } catch (err) {
       console.warn('3D buildings unavailable', err)
     }
+    this.syncTerminal()
+  }
+
+  /** The Grindelwald Terminal and its parking garage, modelled from photos and swisstopo data. */
+  private async loadTerminal(variant: TerminalVariant) {
+    if (this.terminal[variant] || this.terminalLoading.has(variant)) return
+    this.terminalLoading.add(variant)
+    try {
+      const base = import.meta.env.BASE_URL + 'models/terminal/'
+      const place = (await (await fetch(base + 'terminal.json')).json()) as {
+        lon: number; lat: number; height: number; clip?: [number, number][][]; holeRects?: [number, number][][]
+      }
+      // The live terrain shader cuts its own hole (Cesium's clipping does not combine with it).
+      if (place.holeRects && !this.terrainShade.holes.length) {
+        this.terrainShade.holes = place.holeRects
+        this.applyGlobeMaterial()
+      }
+      // The terrain is cut out under the Terminal so it cannot show through its floors.
+      if (place.clip && !this.terminalClip) {
+        this.terminalClip = new ClippingPolygonCollection({
+          polygons: place.clip.map((r) => new ClippingPolygon({ positions: Cartesian3.fromDegreesArray(r.flat()) })),
+        })
+        this.viewer.scene.globe.clippingPolygons = this.terminalClip
+      }
+      const model = await Model.fromGltfAsync({
+        url: base + TERMINAL_FILES[variant],
+        modelMatrix: Transforms.eastNorthUpToFixedFrame(Cartesian3.fromDegrees(place.lon, place.lat, place.height)),
+        // Positions are east, up, −north (Y-up): only the Y-up → Z-up turn, no forward-axis turn.
+        forwardAxis: Axis.X,
+        shadows: ShadowMode.ENABLED,
+        environmentMapOptions: NO_LIGHT_PROBE,
+      })
+      if (this.destroyed) return
+      this.terminal[variant] = model
+      if (!this.terminalAt) {
+        this.terminalAt = Cartesian3.fromDegrees(place.lon, place.lat, place.height)
+        this.checkTerminalDistance()
+      }
+      this.viewer.scene.primitives.add(model)
+      this.syncTerminal()
+    } catch (err) {
+      console.warn('Terminal model unavailable', err)
+    } finally {
+      this.terminalLoading.delete(variant)
+    }
+  }
+
+  /**
+   * Shows the Terminal version for the season and camera distance: the detailed model within about
+   * 2 km, a light shell (no interior or small detail) further out. Each loads the first time it is
+   * wanted; until then the other one, if loaded, stands in.
+   */
+  private syncTerminal() {
+    const season = this.terminalSnowy ? 'winter' : 'summer'
+    const want: TerminalVariant = this.terminalNear ? season : `far-${season}`
+    const alt: TerminalVariant = this.terminalNear ? `far-${season}` : season
+    const shown = this.terminal[want] ? want : this.terminal[alt] ? alt : undefined
+    for (const [k, m] of Object.entries(this.terminal)) if (m) m.show = this.buildingsOn && k === shown
+    // Cesium's own clipping (other base maps) clashes with the live terrain material's textures.
+    if (this.terminalClip) this.terminalClip.enabled = this.buildingsOn && !this.cliffUniforms
+    this.terrainShade.holeOn = this.buildingsOn && shown === season
+    this.syncCliffs()
+    if (!this.terminal[want]) void this.loadTerminal(want)
+    this.viewer.scene.requestRender()
+  }
+
+  /** Near/far switch for the Terminal, with a margin so it does not flip back and forth. */
+  private checkTerminalDistance = () => {
+    if (!this.terminalAt) return
+    const d = Cartesian3.distance(this.viewer.camera.positionWC, this.terminalAt)
+    const near = this.terminalNear ? d < 2300 : d < 1900
+    if (near !== this.terminalNear) {
+      this.terminalNear = near
+      this.syncTerminal()
+    }
   }
 
 
@@ -494,6 +591,8 @@ export class MapEngine {
     if (this.trees) this.trees.show = this.treesOn && this.base !== 'aerial'
     const fixedLight = this.base === 'relief' && !this.sunOn
     const snowy = this.base === 'winter' || (this.base === 'relief' && this.season === 'winter')
+    this.terminalSnowy = snowy
+    this.syncTerminal()
     const key = String(fixedLight)
     if (this.detailedBuildings) {
       let d = this.detailedShaders.get(key)
@@ -573,6 +672,7 @@ export class MapEngine {
   setBuildingsVisible(v: boolean) {
     this.buildingsOn = v
     if (this.detailedBuildings) this.detailedBuildings.show = v
+    this.syncTerminal()
   }
 
   /** Real sun: light and mountain shadows for the time set in the sun bar. */
@@ -1046,6 +1146,7 @@ export class MapEngine {
       globe.material = material
     }
     this.syncCliffs()
+    if (this.terminalClip) this.terminalClip.enabled = this.buildingsOn && !this.cliffUniforms
   }
 
   private syncCliffs = () => {

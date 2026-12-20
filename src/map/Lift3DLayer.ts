@@ -40,6 +40,15 @@ import {
 import type { LiftKind } from './lifts'
 import { instancedGlb } from './instancedGlb'
 
+/**
+ * Supports that are real structures in a hand-built model (scripts/terminal/build-model.mjs):
+ * the cable rests at their height and no generic pylon is drawn there.
+ */
+const MODELLED_SUPPORTS = [
+  // Eiger Express gantry on the riverbank at the Grindelwald Terminal: top 955.1 m + sheave beam.
+  { lon: 8.019258, lat: 46.624236, top: 955.7 },
+]
+
 /** Show pylons and cables within this distance of the camera (m). */
 const STRUCTURE_RANGE = 9_000
 /** Create and animate cabins within this distance (m); beyond it they are a pixel or two. */
@@ -136,6 +145,12 @@ export class Lift3DLayer {
    */
   async load(terrain: TerrainProvider, inputs: Lift3DInput[]): Promise<Map<string, Cartesian3[]>> {
     const plans = inputs.map((i) => ({ input: i, plan: planLift(i.type, i.coords, i.ground) }))
+    for (const { plan } of plans)
+      for (const m of MODELLED_SUPPORTS) {
+        const [mx, my] = plan.plane.toXY([m.lon, m.lat])
+        for (const p of plan.supports)
+          if (!p.station && Math.hypot(p.x - mx, p.y - my) < 5) Object.assign(p, { fixed: true, top: m.top })
+      }
     // Ground under the spans, at ~10 m detail: enough to keep cables clear of the slope.
     const carto = plans.flatMap(({ plan }) =>
       plan.samples.map((s) => {
@@ -263,7 +278,7 @@ export class Lift3DLayer {
     const tubes: Matrix4[] = []
     const heads: Matrix4[] = []
     for (const p of plan.supports) {
-      if (p.station) continue
+      if (p.station || p.fixed) continue
       const headZ = p.top - 0.5
       const base = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground - 1 })
       const scale = new Cartesian3(spec.tube, spec.tube, headZ - (p.ground - 1))

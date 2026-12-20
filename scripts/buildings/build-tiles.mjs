@@ -34,6 +34,10 @@ const WINDOW_MIN_AREA = 40
 // ── Parse ─────────────────────────────────────────────────────────────────────────────
 
 const R = REGION_LV95
+/** Buildings replaced by hand-built models (scripts/terminal): left out of the tiles. */
+const REPLACED = (() => {
+  try { return JSON.parse(fs.readFileSync('public/models/terminal/terminal.json', 'utf8')).buildings } catch { return [] }
+})()
 /** Buildings by km square: key "e-n" (km) → list of { tris: { roof: [], wall: [] }, ... }. */
 const byKm = new Map()
 let nBuildings = 0
@@ -76,6 +80,7 @@ function parseSheet(file) {
   for (const m of s.matchAll(/<bldg:Building gml:id="([^"]+)">([\s\S]*?)<\/bldg:Building>/g)) {
     const [, id, body] = m
     if (body.includes('<gen:value>Gebaeude unsichtbar</gen:value>')) continue
+    if (REPLACED.some((r) => id.endsWith(r))) continue
     const roof = []
     const wall = []
     let groundZ = Infinity
@@ -266,6 +271,7 @@ function union(rs) {
 
 const t0 = Date.now()
 const sheets = fs.readdirSync(IN).filter((f) => f.endsWith('.gml'))
+if (!sheets.length) throw new Error(`No .gml sheets in ${IN}: run node scripts/buildings/fetch.mjs first (it unpacks the zips)`)
 for (const f of sheets) parseSheet(path.join(IN, f))
 console.log(`parsed ${sheets.length} sheets: ${nBuildings} buildings, ${nTris} triangles (${((Date.now() - t0) / 1000).toFixed(0)} s)`)
 

@@ -1,4 +1,6 @@
-import { Cartesian3, Color, Matrix3, Matrix4, Transforms, type Scene } from 'cesium'
+import {
+  Cartesian4,
+  Cartesian3, Color, Matrix3, Matrix4, Transforms, type Scene } from 'cesium'
 import { REGION } from '../config/region'
 
 /**
@@ -97,6 +99,22 @@ uniform vec3 u_terrUp;
 uniform vec3 u_terrCam;
 uniform float u_terrFixedLight;
 uniform float u_terrLiveFar;
+// Holes in the terrain inside a hand-built building (the Grindelwald Terminal): up to 4 rectangles
+// in local metres, each as (centre, half-side a) and (half-side b, on, -).
+uniform vec4 u_terrHoleA0;
+uniform vec4 u_terrHoleB0;
+uniform vec4 u_terrHoleA1;
+uniform vec4 u_terrHoleB1;
+uniform vec4 u_terrHoleA2;
+uniform vec4 u_terrHoleB2;
+uniform vec4 u_terrHoleA3;
+uniform vec4 u_terrHoleB3;
+
+bool ft_inRect(vec2 p, vec4 a, vec4 b) {
+  if (b.z < 0.5) return false;
+  vec2 d = p - a.xy;
+  return abs(dot(d, a.zw)) < dot(a.zw, a.zw) && abs(dot(d, b.xy)) < dot(b.xy, b.xy);
+}
 
 ${names.map(litFn).join('\n')}
 
@@ -193,6 +211,8 @@ czm_material czm_getMaterial(czm_materialInput materialInput) {
   float lat = ${f(LAT0)} + dLat;
   float dLon = p.x / (${f(N_DEG)} * cos(radians(lat)));
   float lon = ${f(C_LON)} + dLon;
+  if (ft_inRect(p.xy, u_terrHoleA0, u_terrHoleB0) || ft_inRect(p.xy, u_terrHoleA1, u_terrHoleB1) ||
+      ft_inRect(p.xy, u_terrHoleA2, u_terrHoleB2) || ft_inRect(p.xy, u_terrHoleA3, u_terrHoleB3)) discard;
   vec2 uv = vec2((${f(C_LON - REGION.west)} + dLon) / ${f(REGION.east - REGION.west)}, (${f(LAT0 - REGION.south)} + dLat) / ${f(REGION.north - REGION.south)});
   if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return m;
 
@@ -374,6 +394,7 @@ export class TerrainShading {
         u_terrCam: new Cartesian3(),
         u_terrFixedLight: this.fixedLight ? 1 : 0,
         u_terrLiveFar: this.liveFar,
+        ...this.holeUniforms(),
       },
       source: source(season),
     }
@@ -383,11 +404,35 @@ export class TerrainShading {
     this.fixedLight = v
   }
 
+  /** Terrain holes: rectangles as 4 corners [lon, lat] each, and whether they are cut. */
+  holes: [number, number][][] = []
+  holeOn = true
+  private holeUniforms() {
+    const out: Record<string, Cartesian4> = {}
+    for (let i = 0; i < 4; i++) {
+      const r = this.holes[i]
+      if (!r || !this.holeOn) {
+        out['u_terrHoleA' + i] = new Cartesian4(0, 0, 0, 0)
+        out['u_terrHoleB' + i] = new Cartesian4(0, 0, 0, 0)
+        continue
+      }
+      const c = r.map(([lon, lat]) => {
+        const d = Cartesian3.subtract(Cartesian3.fromDegrees(lon, lat, 0), this.origin, new Cartesian3())
+        return Matrix3.multiplyByVector(this.toEnu, d, d)
+      })
+      const cx = (c[0].x + c[2].x) / 2, cy = (c[0].y + c[2].y) / 2
+      out['u_terrHoleA' + i] = new Cartesian4(cx, cy, (c[1].x - c[0].x) / 2, (c[1].y - c[0].y) / 2)
+      out['u_terrHoleB' + i] = new Cartesian4((c[3].x - c[0].x) / 2, (c[3].y - c[0].y) / 2, 1, 0)
+    }
+    return out
+  }
+
   /** Copies the camera position (local east-north-up) and settings into the live uniforms. */
   update(scene: Scene, target: Record<string, unknown>) {
     const d = Cartesian3.subtract(scene.camera.positionWC, this.origin, this.scratch)
     target.u_terrCam = Matrix3.multiplyByVector(this.toEnu, d, new Cartesian3())
     target.u_terrFixedLight = this.fixedLight ? 1 : 0
     target.u_terrLiveFar = this.liveFar
+    Object.assign(target, this.holeUniforms())
   }
 }

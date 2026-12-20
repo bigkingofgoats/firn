@@ -73,6 +73,8 @@ export interface Support {
   /** Cable height (absolute, m) at this support. */
   top: number
   station: boolean
+  /** A real structure modelled elsewhere (e.g. the Terminal's gantry): fixed height, no pylon drawn. */
+  fixed?: boolean
   /** Direction of the line at this point (radians, counter-clockwise from east). */
   angle: number
 }
@@ -150,7 +152,7 @@ export function fitHeights(plan: LiftPlan, sampleGround: number[]) {
       if (deficit <= 0.2) return
       let raised = false
       for (const p of [a, b]) {
-        if (p.station) continue
+        if (p.station || p.fixed) continue
         const max = p.ground + spec.pylon[1]
         if (p.top < max) {
           p.top = Math.min(max, p.top + deficit)
