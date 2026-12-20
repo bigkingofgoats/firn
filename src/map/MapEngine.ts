@@ -68,6 +68,10 @@ const QUALITY: Record<Quality, { msaa: number; terrain: number; buildings: numbe
  * without it, so it is off.
  */
 const NO_LIGHT_PROBE = { enabled: false }
+/** The camera is pushed back up when it gets closer to the ground than this (m)… */
+const MIN_CLEARANCE = 8
+/** …to this height above it. */
+const SAFE_CLEARANCE = 35
 
 /** The Terminal model's versions: detailed (near) and light (far), each in summer and winter. */
 type TerminalVariant = 'summer' | 'winter' | 'far-summer' | 'far-winter'
@@ -429,10 +433,65 @@ export class MapEngine {
     void this.loadTrees()
   }
 
+  /**
+   * Download ahead: once the first view has loaded, the map-file cache (public/sw.js) quietly
+   * fetches the relief map (zoom 8–15) and swisstopo's terrain (levels 8–14) for the whole region,
+   * about 35 MB once, so later views anywhere in the region load from this device. Skipped when
+   * the browser asks to save data, or without the cache.
+   */
+  private scheduleDownloadAhead(terrain: object) {
+    const sw = navigator.serviceWorker
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+    if (!sw || conn?.saveData) return
+    let started = false
+    const stop = this.viewer.scene.globe.tileLoadProgressEvent.addEventListener((pending: number) => {
+      if (pending > 0 || started) return
+      started = true
+      stop()
+      window.setTimeout(async () => {
+        const reg = await sw.ready
+        const target = sw.controller ?? reg.active
+        if (!target || this.destroyed) return
+        sw.addEventListener('message', (e) => {
+          if (e.data?.type === 'prefetch-progress' && e.data.done === e.data.total) console.info(`Map saved for faster loading (${e.data.total} files)`)
+        })
+        target.postMessage({ type: 'prefetch', urls: this.downloadAheadUrls(terrain) })
+      }, 4000)
+    })
+  }
+
+  private downloadAheadUrls(terrain: object): string[] {
+    const R = REGION
+    const urls: string[] = []
+    const base = new URL(import.meta.env.BASE_URL, location.href).href
+    const lonX = (lon: number, z: number) => Math.floor(((lon + 180) / 360) * 2 ** z)
+    const latY = (lat: number, z: number) => {
+      const r = CesiumMath.toRadians(lat)
+      return Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * 2 ** z)
+    }
+    // Coarse levels first, so the overview is complete early.
+    for (let z = 8; z <= 15; z++)
+      for (let x = lonX(R.west, z); x <= lonX(R.east, z); x++)
+        for (let y = latY(R.north, z); y <= latY(R.south, z); y++) urls.push(`${base}tiles/relief-${this.season}/${z}/${x}/${y}.webp`)
+    // swisstopo terrain: geographic tiles, rows counted from the south (TMS).
+    const layer = (terrain as unknown as { _layers?: { version?: string; tileUrlTemplates?: string[] }[] })._layers?.[0]
+    const template = layer?.tileUrlTemplates?.[0]
+    if (layer?.version && template) {
+      for (let L = 8; L <= 14; L++) {
+        const w = 180 / 2 ** L
+        for (let x = Math.floor((R.west + 180) / w); x <= Math.floor((R.east + 180) / w); x++)
+          for (let y = Math.floor((R.south + 90) / w); y <= Math.floor((R.north + 90) / w); y++)
+            urls.push(TERRAIN_URL + template.replace('{z}', String(L)).replace('{x}', String(x)).replace('{y}', String(y)).replace('{version}', layer.version))
+      }
+    }
+    return urls
+  }
+
   private async loadTerrain() {
     const terrain = await this.terrainReady
     if (this.destroyed) return
     this.viewer.terrainProvider = terrain
+    this.scheduleDownloadAhead(terrain)
     this.labels.load(terrain).catch((err) => console.warn('Map names unavailable', err))
     try {
       await this.lifts.load(terrain)
@@ -838,6 +897,16 @@ export class MapEngine {
   private keepCameraInRegion = () => {
     const cam = this.viewer.camera
     const c = cam.positionCartographic
+    // Never below the ground: under the terrain nothing can be picked, so the mouse controls
+    // barely move the camera and the view looks frozen. Lift it back above the surface.
+    const ground = this.viewer.scene.globe.getHeight(c)
+    if (ground !== undefined && c.height < ground + MIN_CLEARANCE) {
+      cam.setView({
+        destination: Cartesian3.fromRadians(c.longitude, c.latitude, ground + SAFE_CLEARANCE),
+        orientation: { heading: cam.heading, pitch: cam.pitch, roll: 0 },
+      })
+      return
+    }
     const lon = CesiumMath.toDegrees(c.longitude)
     const lat = CesiumMath.toDegrees(c.latitude)
     const m = CAMERA_MARGIN
@@ -880,13 +949,19 @@ export class MapEngine {
     this.scheduleHover()
   }
 
-  /** Elevation readout: at most ~15 times a second, always ending at the latest position. */
+  /**
+   * Elevation readout: at most ~15 times a second, always ending at the latest position. Never
+   * while the view moves or a button is held: reading the depth back makes the GPU stop and
+   * hand over its picture, which breaks up the frames while pivoting or panning. It runs once
+   * the view comes to rest instead.
+   */
   private scheduleReadout() {
+    if (this.cameraMoving || this.pointerDown) return
     if (this.readoutTimer) return
     const wait = Math.max(0, READOUT_INTERVAL - (performance.now() - this.lastReadoutAt))
     this.readoutTimer = window.setTimeout(() => {
       this.readoutTimer = 0
-      if (this.destroyed || !this.pendingMove) return
+      if (this.destroyed || !this.pendingMove || this.cameraMoving || this.pointerDown) return
       this.lastReadoutAt = performance.now()
       this.timedInput(() => this.updateReadout(this.pendingMove!))
     }, wait)
@@ -984,6 +1059,7 @@ export class MapEngine {
 
   private onCameraMoveEnd = () => {
     this.cameraMoving = false
+    this.scheduleReadout()
     this.scheduleHover()
   }
 
@@ -995,6 +1071,7 @@ export class MapEngine {
   private onPointerUp = () => {
     if (!this.pointerDown) return
     this.pointerDown = false
+    this.scheduleReadout()
     this.scheduleHover()
   }
 
