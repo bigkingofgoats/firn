@@ -296,11 +296,12 @@ const mLine = lifts.find((l) => /Grindelwald-Männlichen/.test(l.name))
 /**
  * Where each cableway enters its hall: the hall wall facing along the line gets an opening.
  * Eiger Express: the full-height bay behind the gantry (photos). Männlichen gondola: an opening
- * for the cabins (estimate: 8 m wide, 941–953 m).
+ * for the cabins (estimate: 10 m wide, 941–953 m), with rails as far apart as the lift's ropes (6.2 m)
+ * at 947.1 m, the height the map's lift layer uses there (src/map/Lift3DLayer.ts, MODELLED_STATIONS).
  */
 const BAYS = [
   { hall: eiger, line: eigerLine, half: BAY_HALF, z0: -Infinity, z1: Infinity, rails: 4.2, cable: 947, depth: 32 },
-  { hall: maennlichen, line: mLine, half: 4, z0: 941, z1: 953, rails: 3.1, cable: 948, depth: 24 },
+  { hall: maennlichen, line: mLine, half: 5, z0: 941, z1: 953, rails: 6.2, cable: 947.1, depth: 24 },
 ].map((b) => {
   const c0 = toLv(b.line.coords[0]), c1 = toLv(b.line.coords[1])
   const len = Math.hypot(c1[0] - c0[0], c1[1] - c0[1])

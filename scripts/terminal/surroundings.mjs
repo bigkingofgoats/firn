@@ -253,7 +253,8 @@ export function buildSurroundings({ tri, box, beam, local, M, setFar }) {
     }
   }
   setFar(false)
-  const railing = [[2644359.1, 1163886.7], [2644413, 1163859.3], [2644458, 1163816]]
+  // Along the top of the bank in front of the halls, as on the aerial photo, ending at the Eiger hall.
+  const railing = [[2644358.5, 1163887], [2644384.1, 1163875.4], [2644410.6, 1163862.8], [2644436.9, 1163851.2], [2644461, 1163840.1]]
   {
     const pts = clipDense(railing, 2)[0]
     const s = lengths(pts)

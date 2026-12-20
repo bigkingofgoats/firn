@@ -49,6 +49,16 @@ const MODELLED_SUPPORTS = [
   { lon: 8.019258, lat: 46.624236, top: 955.7 },
 ]
 
+/**
+ * Stations inside a hand-built model: every station point within `radius` of the given point gets
+ * its rope at `top`, so cabins run on the model's station rails instead of at ground height.
+ */
+const MODELLED_STATIONS = [
+  // Männlichen gondola valley station in the Grindelwald Terminal: rails at 947.1 m, so the cabin
+  // floors (4.55 m below the rope) come in level with the 942.5 m boarding platform.
+  { lon: 8.018523, lat: 46.624703, radius: 35, top: 947.1 },
+]
+
 /** Show pylons and cables within this distance of the camera (m). */
 const STRUCTURE_RANGE = 9_000
 /** Create and animate cabins within this distance (m); beyond it they are a pixel or two. */
@@ -152,6 +162,11 @@ export class Lift3DLayer {
         const [mx, my] = plan.plane.toXY([m.lon, m.lat])
         for (const p of plan.supports)
           if (!p.station && Math.hypot(p.x - mx, p.y - my) < 5) Object.assign(p, { fixed: true, top: m.top })
+      }
+    for (const { plan } of plans)
+      for (const m of MODELLED_STATIONS) {
+        const [mx, my] = plan.plane.toXY([m.lon, m.lat])
+        for (const p of plan.supports) if (p.station && Math.hypot(p.x - mx, p.y - my) < m.radius) p.top = m.top
       }
     // Ground under the spans, at ~10 m detail: enough to keep cables clear of the slope.
     const carto = plans.flatMap(({ plan }) =>
