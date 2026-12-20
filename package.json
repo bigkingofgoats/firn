@@ -22,7 +22,8 @@
     "relief:photo": "node scripts/relief/photo.mjs fetch && node scripts/relief/photo.mjs bake",
     "buildings:fetch": "node scripts/buildings/fetch.mjs",
     "buildings:tiles": "node scripts/buildings/build-tiles.mjs",
-    "relief:village": "node scripts/relief/village.mjs zones && node scripts/relief/village.mjs fetch && node scripts/relief/village.mjs bake"
+    "relief:village": "node scripts/relief/village.mjs zones && node scripts/relief/village.mjs fetch && node scripts/relief/village.mjs bake",
+    "models:cabins": "node scripts/lifts/build-atria.mjs"
   },
   "dependencies": {
     "@fontsource-variable/ibm-plex-sans": "^5.3.1",

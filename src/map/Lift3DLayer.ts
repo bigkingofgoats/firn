@@ -52,7 +52,9 @@ const MODELLED_SUPPORTS = [
 /** Show pylons and cables within this distance of the camera (m). */
 const STRUCTURE_RANGE = 9_000
 /** Create and animate cabins within this distance (m); beyond it they are a pixel or two. */
-const CABIN_RANGE: Record<Lift3DType, number> = { chair: 2_200, drag: 1_800, gondola: 3_500, gondola3s: 6_000, cablecar: 7_000 }
+/** Height the lattice tower model is built at (scripts/build-lift-models.mjs, TOWER3S_H). */
+const TOWER_MODEL_HEIGHT = 60
+const CABIN_RANGE: Record<Lift3DType, number> = { chair: 2_200, drag: 1_800, gondola: 3_500, gondolaM: 3_500, gondolaF: 3_500, gondola3s: 6_000, cablecar: 7_000 }
 const CABLE_COLOR = Color.fromCssColorString('#1c2026').withAlpha(0.9)
 
 export interface Lift3DInput {
@@ -274,30 +276,51 @@ export class Lift3DLayer {
     b.structure = coll
     this.root.add(coll)
     const { spec } = plan
-    // Pylons: a tube scaled to height, and the head with sheaves on top; one batch each per lift.
+    // Pylons: a tube scaled to height on a concrete foundation (or, for the 3S, a lattice tower),
+    // and the head with sheaves on top; one batch each per lift.
     const tubes: Matrix4[] = []
+    const bases: Matrix4[] = []
     const heads: Matrix4[] = []
     for (const p of plan.supports) {
       if (p.station || p.fixed) continue
       const headZ = p.top - 0.5
-      const base = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground - 1 })
-      const scale = new Cartesian3(spec.tube, spec.tube, headZ - (p.ground - 1))
-      tubes.push(this.local(b, this.placeMatrix(base, p.angle, new Matrix4(), scale)))
+      if (spec.tower) {
+        // Lattice tower: its top sits 3.2 m under the head point (the head's arm reaches down to it).
+        const base = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground })
+        const scale = new Cartesian3(1, 1, Math.max(5, headZ - 3.2 - p.ground) / TOWER_MODEL_HEIGHT)
+        tubes.push(this.local(b, this.placeMatrix(base, p.angle, new Matrix4(), scale)))
+      } else {
+        const base = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground - 1 })
+        const scale = new Cartesian3(spec.tube, spec.tube, headZ - (p.ground - 1))
+        tubes.push(this.local(b, this.placeMatrix(base, p.angle, new Matrix4(), scale)))
+        const foot = this.toCartesian(plan, { x: p.x, y: p.y, h: p.ground })
+        bases.push(this.local(b, this.placeMatrix(foot, p.angle, new Matrix4(), new Cartesian3(spec.tube, spec.tube, 1))))
+      }
       heads.push(this.local(b, this.placeMatrix(this.toCartesian(plan, { x: p.x, y: p.y, h: headZ }), p.angle, new Matrix4())))
     }
     if (tubes.length) {
-      const [t, h] = await Promise.all([this.batch('pylon-tube', b, tubes.length, tubes), this.batch(spec.head, b, heads.length, heads)])
-      coll.add(t)
-      coll.add(h)
+      const parts = await Promise.all([
+        this.batch(spec.tower ?? 'pylon-tube', b, tubes.length, tubes),
+        this.batch(spec.head, b, heads.length, heads),
+        ...(bases.length ? [this.batch('pylon-base', b, bases.length, bases)] : []),
+      ])
+      for (const part of parts) coll.add(part)
       this.viewer.scene.requestRender()
     }
     // Cables.
     const lines = new PolylineCollection()
     const material = Material.fromType('Color', { color: CABLE_COLOR })
+    const tr = plan.spec.trackRopes
     for (const side of [1, -1] as const) {
+      if (tr) {
+        // 3S: two track ropes the carriage runs on, and the haul rope just below, between them.
+        for (const o of [-tr, tr]) lines.add({ positions: track(plan, side, o).map((p) => this.toCartesian(plan, p)), width: 1.6, material, id: `lift3d:${b.key}` })
+        lines.add({ positions: track(plan, side).map((p) => this.toCartesian(plan, { ...p, h: p.h - 0.32 })), width: 1.2, material, id: `lift3d:${b.key}` })
+        continue
+      }
       lines.add({
         positions: track(plan, side).map((p) => this.toCartesian(plan, p)),
-        width: plan.type === 'cablecar' || plan.type === 'gondola3s' ? 2 : 1.4,
+        width: plan.type === 'cablecar' ? 2 : 1.4,
         material,
         id: `lift3d:${b.key}`,
       })
@@ -330,9 +353,9 @@ export class Lift3DLayer {
     // Circulating lifts: all cabins in one batch; the graphics card moves each along the loop.
     const loop = cabinLoop(plan)
     const total = loop[loop.length - 1].s
-    const count = Math.max(2, Math.round(total / plan.spec.interval))
+    const count = plan.spec.cabins ?? Math.max(2, Math.round(total / plan.spec.interval))
     const path = this.pathTexture(b, loop, count)
-    const shader = cabinShader(path, total, count)
+    const shader = cabinShader(path, total, count, plan.spec.vip ?? -1)
     b.cabins = { models: [], loop, shader, total }
     // Each cabin starts at its own point on the loop, so Cesium's bounds for the batch cover the
     // whole lift (it decides near and far from them); the shader takes that start back off.
@@ -498,7 +521,7 @@ const PATH_EXACT_EVERY = 32
  * Moves each cabin of a batch along its lift: cabin i is at time (now + i·loop/count) on the loop,
  * read from the path texture. Positions are in the lift frame (Z up); the model is glTF (Y up).
  */
-function cabinShader(path: { texture: TextureUniform; rows: number; n: number; dt: number }, total: number, count: number) {
+function cabinShader(path: { texture: TextureUniform; rows: number; n: number; dt: number }, total: number, count: number, vip = -1) {
   // The per-cabin start positions follow the path samples in the texture.
   return new CustomShader({
     uniforms: {
@@ -509,8 +532,9 @@ function cabinShader(path: { texture: TextureUniform; rows: number; n: number; d
       u_dt: { type: UniformType.FLOAT, value: path.dt },
       u_n: { type: UniformType.FLOAT, value: path.n },
       u_rows: { type: UniformType.FLOAT, value: path.rows },
+      u_vip: { type: UniformType.FLOAT, value: vip },
     },
-    varyings: { v_cabinNormalEC: VaryingType.VEC3 },
+    varyings: { v_cabinNormalEC: VaryingType.VEC3, v_vip: VaryingType.FLOAT },
     vertexShaderText: /* glsl */ `
       vec4 cabinTexel(float j) {
         float row = floor(j / ${PATH_TEX_WIDTH}.0);
@@ -519,6 +543,7 @@ function cabinShader(path: { texture: TextureUniform; rows: number; n: number; d
       }
       void vertexMain(VertexInput vsInput, inout czm_modelVertexOutput vsOutput) {
         float id = float(vsInput.featureIds.instanceFeatureId_0);
+        v_vip = abs(id - u_vip) < 0.5 ? 1.0 : 0.0;
         float s = mod(u_time + id * u_total / u_count, u_total);
         float f = s / u_dt;
         float k = min(floor(f), u_n - 2.0);
@@ -539,6 +564,13 @@ function cabinShader(path: { texture: TextureUniform; rows: number; n: number; d
     fragmentShaderText: /* glsl */ `
       void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
         material.normalEC = normalize(v_cabinNormalEC);
+        // VIP cabin: the body paint becomes gold. The 3S cabin's body paint is the only material with
+        // roughness 0.41 (scripts/lifts/build-atria.mjs), which is how it is recognised here.
+        if (v_vip > 0.5 && abs(material.roughness - 0.41) < 0.004) {
+          material.diffuse = vec3(0.34, 0.24, 0.085);
+          material.specular = vec3(0.45, 0.36, 0.2);
+          material.roughness = 0.3;
+        }
       }
     `,
   })

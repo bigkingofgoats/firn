@@ -3,7 +3,7 @@
 // pylon heights, sagging cables for both directions of travel, and the path the cabins follow.
 import type { LiftKind } from './lifts'
 
-export type Lift3DType = 'chair' | 'gondola' | 'gondola3s' | 'cablecar' | 'drag'
+export type Lift3DType = 'chair' | 'gondola' | 'gondolaM' | 'gondolaF' | 'gondola3s' | 'cablecar' | 'drag'
 
 export interface LiftSpec {
   /** Distance between the up and down cables (m). */
@@ -29,12 +29,24 @@ export interface LiftSpec {
   reversible?: boolean
   /** Waiting time in the stations of a reversible lift (s). */
   dwell?: number
+  /** Lattice tower model instead of a tube (built 60 m tall, scaled to each tower's height). */
+  tower?: string
+  /** Fixed number of cabins on the loop (overrides `interval`). */
+  cabins?: number
+  /** 3S lift: two track ropes per direction this far either side of the line (m), haul rope between. */
+  trackRopes?: number
+  /** Cabin index (from 0) painted gold, e.g. the Eiger Express VIP cabin. */
+  vip?: number
 }
 
 export const SPECS: Record<Lift3DType, LiftSpec> = {
   chair: { gauge: 5, station: 5.5, pylon: [9, 24], clear: 4.5, sag: 0.022, speed: 5, stationSpeed: 0.9, interval: 10, model: 'chair', head: 'head-chair', tube: 0.36 },
   gondola: { gauge: 6.2, station: 6.5, pylon: [13, 45], clear: 7.5, sag: 0.025, speed: 5.5, stationSpeed: 0.5, interval: 14, model: 'gondola', head: 'head-gondola', tube: 0.5 },
-  gondola3s: { gauge: 8.4, station: 9, pylon: [25, 90], clear: 14, sag: 0.02, speed: 7.5, stationSpeed: 0.6, interval: 26, model: 'gondola-3s', head: 'head-3s', tube: 1.1 },
+  // Grindelwald–Männlichen (2019): 10-seat cabins, 111 on the loop, 6.5 m/s.
+  gondolaM: { gauge: 6.2, station: 6.5, pylon: [13, 45], clear: 7.5, sag: 0.025, speed: 6.5, stationSpeed: 0.5, interval: 14, cabins: 111, model: 'gondola-m10', head: 'head-gondola', tube: 0.5 },
+  // Firstbahn (1991): 6-seat cabins.
+  gondolaF: { gauge: 5.6, station: 6.5, pylon: [12, 40], clear: 7, sag: 0.025, speed: 5, stationSpeed: 0.5, interval: 14, model: 'gondola-f6', head: 'head-gondola-f', tube: 0.45 },
+  gondola3s: { gauge: 8.4, station: 9, pylon: [25, 90], clear: 14, sag: 0.02, speed: 8, stationSpeed: 0.6, interval: 40, cabins: 44, trackRopes: 0.3, vip: 0, tower: 'tower-3s', model: 'gondola-3s', head: 'head-3s', tube: 1.1 },
   cablecar: { gauge: 10, station: 10, pylon: [20, 80], clear: 16, sag: 0.035, speed: 10, stationSpeed: 10, interval: 0, model: 'cablecar', head: 'head-cablecar', tube: 1.3, reversible: true, dwell: 45 },
   drag: { gauge: 2.6, station: 6.5, pylon: [7.5, 7.5], clear: 0, sag: 0.008, speed: 3, stationSpeed: 3, interval: 5.5, model: 'tbar', head: 'head-drag', tube: 0.2 },
 }
@@ -43,7 +55,12 @@ export function liftType(kind: LiftKind, name: string | null): Lift3DType | null
   if (kind === 'chair_lift') return 'chair'
   if (kind === 'drag_lift') return 'drag'
   if (kind === 'cable_car') return 'cablecar'
-  if (kind === 'gondola') return name && /3S|Eiger Express/i.test(name) ? 'gondola3s' : 'gondola'
+  if (kind === 'gondola') {
+    if (name && /3S|Eiger Express/i.test(name)) return 'gondola3s'
+    if (name && /M[äa]nnlichen/i.test(name)) return 'gondolaM'
+    if (name && /Firstbahn/i.test(name)) return 'gondolaF'
+    return 'gondola'
+  }
   return null
 }
 

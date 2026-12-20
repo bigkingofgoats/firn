@@ -7,7 +7,7 @@
 //
 // Bump OWN_VERSION whenever the app's own map files (relief tiles, trees, buildings, lift
 // models) are re-rendered, so devices drop their old copies.
-const OWN_VERSION = 7
+const OWN_VERSION = 8
 const OWN_CACHE = `firn-own-v${OWN_VERSION}`
 const META_CACHE = 'firn-meta'
 const META_KEY = '/__firn-swisstopo-state'
