@@ -3,6 +3,9 @@ import {
   Cartesian3, Color, Matrix3, Matrix4, Transforms, type Scene } from 'cesium'
 import { REGION } from '../config/region'
 
+/** Terrain holes the shader can cut: the Terminal's halls (4) and the river channel (64). */
+const HOLE_MAX = 72
+
 /**
  * Live terrain: the relief map drawn by the GPU from the 3D shape, at screen sharpness.
  *
@@ -101,19 +104,15 @@ uniform float u_terrFixedLight;
 uniform float u_terrLiveFar;
 // Holes in the terrain inside a hand-built building (the Grindelwald Terminal): up to 4 rectangles
 // in local metres, each as (centre, half-side a) and (half-side b, on, -).
-uniform vec4 u_terrHoleA0;
-uniform vec4 u_terrHoleB0;
-uniform vec4 u_terrHoleA1;
-uniform vec4 u_terrHoleB1;
-uniform vec4 u_terrHoleA2;
-uniform vec4 u_terrHoleB2;
-uniform vec4 u_terrHoleA3;
-uniform vec4 u_terrHoleB3;
+${Array.from({ length: HOLE_MAX }, (_, i) => `uniform vec4 u_terrHoleA${i};\nuniform vec4 u_terrHoleB${i};`).join('\n')}
+uniform vec4 u_terrHoleBox;
 
-bool ft_inRect(vec2 p, vec4 a, vec4 b) {
-  if (b.z < 0.5) return false;
-  vec2 d = p - a.xy;
-  return abs(dot(d, a.zw)) < dot(a.zw, a.zw) && abs(dot(d, b.xy)) < dot(b.xy, b.xy);
+// A convex quad (corners a.xy, a.zw, b.xy, b.zw in order, either winding); all-zero = unused.
+float ft_cross(vec2 u, vec2 v) { return u.x * v.y - u.y * v.x; }
+bool ft_inQuad(vec2 p, vec4 a, vec4 b) {
+  float s0 = ft_cross(a.zw - a.xy, p - a.xy), s1 = ft_cross(b.xy - a.zw, p - a.zw);
+  float s2 = ft_cross(b.zw - b.xy, p - b.xy), s3 = ft_cross(a.xy - b.zw, p - b.zw);
+  return (s0 > 0.0 && s1 > 0.0 && s2 > 0.0 && s3 > 0.0) || (s0 < 0.0 && s1 < 0.0 && s2 < 0.0 && s3 < 0.0);
 }
 
 ${names.map(litFn).join('\n')}
@@ -211,8 +210,10 @@ czm_material czm_getMaterial(czm_materialInput materialInput) {
   float lat = ${f(LAT0)} + dLat;
   float dLon = p.x / (${f(N_DEG)} * cos(radians(lat)));
   float lon = ${f(C_LON)} + dLon;
-  if (ft_inRect(p.xy, u_terrHoleA0, u_terrHoleB0) || ft_inRect(p.xy, u_terrHoleA1, u_terrHoleB1) ||
-      ft_inRect(p.xy, u_terrHoleA2, u_terrHoleB2) || ft_inRect(p.xy, u_terrHoleA3, u_terrHoleB3)) discard;
+  // Terrain holes (the Terminal's halls, the river channel): only tested inside their bounding box.
+  if (all(greaterThan(p.xy, u_terrHoleBox.xy)) && all(lessThan(p.xy, u_terrHoleBox.zw))) {
+    if (${Array.from({ length: HOLE_MAX }, (_, i) => `ft_inQuad(p.xy, u_terrHoleA${i}, u_terrHoleB${i})`).join(' ||\n        ')}) discard;
+  }
   vec2 uv = vec2((${f(C_LON - REGION.west)} + dLon) / ${f(REGION.east - REGION.west)}, (${f(LAT0 - REGION.south)} + dLat) / ${f(REGION.north - REGION.south)});
   if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return m;
 
@@ -404,14 +405,21 @@ export class TerrainShading {
     this.fixedLight = v
   }
 
-  /** Terrain holes: rectangles as 4 corners [lon, lat] each, and whether they are cut. */
+  /**
+   * Terrain holes, as convex quads of 4 corners [lon, lat] each: the Terminal's halls (cut only
+   * while its detailed model shows) and the river channel (cut while any Terminal model shows).
+   */
   holes: [number, number][][] = []
   holeOn = true
+  riverHoles: [number, number][][] = []
+  riverOn = true
   private holeUniforms() {
     const out: Record<string, Cartesian4> = {}
-    for (let i = 0; i < 4; i++) {
-      const r = this.holes[i]
-      if (!r || !this.holeOn) {
+    const quads = [...(this.holeOn ? this.holes : []), ...(this.riverOn ? this.riverHoles : [])].slice(0, HOLE_MAX)
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
+    for (let i = 0; i < HOLE_MAX; i++) {
+      const r = quads[i]
+      if (!r) {
         out['u_terrHoleA' + i] = new Cartesian4(0, 0, 0, 0)
         out['u_terrHoleB' + i] = new Cartesian4(0, 0, 0, 0)
         continue
@@ -420,10 +428,11 @@ export class TerrainShading {
         const d = Cartesian3.subtract(Cartesian3.fromDegrees(lon, lat, 0), this.origin, new Cartesian3())
         return Matrix3.multiplyByVector(this.toEnu, d, d)
       })
-      const cx = (c[0].x + c[2].x) / 2, cy = (c[0].y + c[2].y) / 2
-      out['u_terrHoleA' + i] = new Cartesian4(cx, cy, (c[1].x - c[0].x) / 2, (c[1].y - c[0].y) / 2)
-      out['u_terrHoleB' + i] = new Cartesian4((c[3].x - c[0].x) / 2, (c[3].y - c[0].y) / 2, 1, 0)
+      for (const q of c) { x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y) }
+      out['u_terrHoleA' + i] = new Cartesian4(c[0].x, c[0].y, c[1].x, c[1].y)
+      out['u_terrHoleB' + i] = new Cartesian4(c[2].x, c[2].y, c[3].x, c[3].y)
     }
+    out.u_terrHoleBox = x0 < x1 ? new Cartesian4(x0, y0, x1, y1) : new Cartesian4(1, 1, -1, -1)
     return out
   }
 

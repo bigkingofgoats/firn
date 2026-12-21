@@ -10,6 +10,7 @@
 // edges and rocky banks (trace-river.mjs → river.json), and paved areas, car-park bays, painted
 // lines, zebra crossings and the garage entrance (trace-ground.mjs → ground-features.json).
 import fs from 'node:fs'
+import { buildRiver } from './river.mjs'
 
 const G = JSON.parse(fs.readFileSync('data/terminal/ground.json'))
 /** Map ground height (m) at an LV95 point, bilinear on the sampled grid. */
@@ -123,7 +124,7 @@ function subdivide([a, b, c], max, out) {
   else { const x = mid(c, a); subdivide([a, b, x], max, out); subdivide([x, b, c], max, out) }
 }
 
-export function buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foamAt, footprints }) {
+export function buildSurroundings({ tri, triUv, triN, box, beam, local, M, setFar, footprints }) {
   const L = (e, n, z) => local([e, n, z])
   /** A band between offsets d0 and d1 along a polyline, lifted h above the ground (or at zFn). */
   function band(mat, pts, d0, d1, h, zFn) {
@@ -231,7 +232,13 @@ export function buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foa
       }
     }
     // Yellow height-limit bar across the opening, and ceiling lights.
-    bx(M.yellowMarking, U0 + 0.3, U1 - 0.3, V0 + 0.2, V0 + 0.3, TOP - 0.95, TOP - 0.8)
+    // Red-and-white height bar with parking signs, hung under the lintel (street photo).
+    bx(M.yellowMarking, U0 + 0.3, U1 - 0.3, V0 + 0.18, V0 + 0.28, TOP - 1.05, TOP - 0.6)
+    {
+      const zb = TOP - 1.05, zt = TOP - 0.6, v = V0 + 0.29, rep = (U1 - U0 - 0.6) / 7.7
+      triUv(M.entranceBand, P(U1 - 0.3, v, zb), P(U0 + 0.3, v, zb), P(U0 + 0.3, v, zt), [0, 1], [rep, 1], [rep, 0])
+      triUv(M.entranceBand, P(U1 - 0.3, v, zb), P(U0 + 0.3, v, zt), P(U1 - 0.3, v, zt), [0, 1], [rep, 0], [0, 0])
+    }
     for (let u = U0 + 3; u < U1 - 1; u += 6) for (const v of [16, 22])
       quad(M.light, P(u - 1.2, v - 0.1, TOP - 0.02), P(u + 1.2, v - 0.1, TOP - 0.02), P(u + 1.2, v + 0.1, TOP - 0.02), P(u - 1.2, v + 0.1, TOP - 0.02))
     // Lane arrows painted inside, pointing in (east bay) and out (west bay).
@@ -248,27 +255,46 @@ export function buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foa
   const WIDTH = { 9: 7, 10: 5.5, 11: 4, 15: 1.8, 16: 1.6 }
   const roads = readLines('tlm-ch.swisstopo.swisstlm3d-strassen.json')
   const lampSpots = [], clearSegs = [] // [a, b, half-width] where the snow layer stays off
-  for (const r of roads) {
+  // Every road's centre line, so kerbs and painted lines stop where another road joins.
+  const segDist = ([e, n], a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy || 1, t = Math.max(0, Math.min(1, ((e - a[0]) * dx + (n - a[1]) * dy) / l2)); return Math.hypot(e - a[0] - t * dx, n - a[1] - t * dy) }
+  const roadSegs = []
+  roads.forEach((r, id) => {
+    const w = WIDTH[r.props.objektart]
+    if (!w || r.props.objektart >= 15) return
+    for (const pts of clipDense(r.pts, 2)) for (let i = 0; i < pts.length - 1; i++) roadSegs.push([pts[i], pts[i + 1], w / 2, id])
+  })
+  const onOtherRoad = (p, id, margin = -0.1) => roadSegs.some(([a, b, hw, rid]) => rid !== id && segDist(p, a, b) < hw + margin)
+  for (const [rid, r] of roads.entries()) {
     const w = WIDTH[r.props.objektart]
     if (!w) continue
     const path = r.props.objektart >= 15
     for (const pts of clipDense(r.pts, 2)) {
       for (let i = 0; i < pts.length - 1; i++) clearSegs.push([pts[i], pts[i + 1], w / 2 + (path ? 0.15 : 0.25), path ? 0 : 1])
-      if (path) { band(M.path, pts, -w / 2, w / 2, 0.1); continue }
-      // Asphalt just above the map's own (painted) road, kerbs either side, a snow bank in winter.
+      // Where the block's edge cuts a road, its surface sinks over the last 8 m onto the map's own
+      // road (painted in the relief), with no kerbs or lines there, so it runs on instead of ending.
+      const sL = lengths(pts), Ltot = sL[sL.length - 1]
+      const atEdge = ([e, n]) => Math.min(e - BOX.e0, BOX.e1 - e, n - BOX.n0, BOX.n1 - n) < 3
+      const cutA = atEdge(pts[0]), cutB = atEdge(pts[pts.length - 1])
+      const endD = (d) => Math.min(cutA ? d : Infinity, cutB ? Ltot - d : Infinity)
+      const taper = (k) => { const d = endD(sL[k]); return d >= 8 ? 1 : 0.2 + (0.8 * d) / 8 }
+      const nrB = normals(pts)
+      const sunk = (h) => (k, d) => { const p = off(pts[k], nrB[k], d); return ground(p[0], p[1]) + h * taper(k) }
+      if (path) { band(M.path, pts, -w / 2, w / 2, 0.1, sunk(0.1)); continue }
+      // Asphalt just above the map's own (painted) road, kerbs either side (the winter snow bank
+      // beside the kerb is part of the snow layer below).
       const lift = r.props.objektart === 9 ? 0.16 : 0.15
-      band(M.asphalt, pts, -w / 2, w / 2, lift)
+      band(M.asphalt, pts, -w / 2, w / 2, lift, sunk(lift))
       setFar(false)
-      // Kerbs 12 cm wide, 10 cm above the asphalt; none (and no snow banks) inside a traced paved
+      // Kerbs 12 cm wide, 10 cm above the asphalt; none inside a traced paved
       // area, where swissTLM3D's centre line is not the road's real middle.
       const nrK = normals(pts)
       for (let i = 0; i < pts.length - 1; i++) {
         const seg = [pts[i], pts[i + 1]]
+        if (endD(sL[i]) < 8 || endD(sL[i + 1]) < 8) continue
         for (const sd of [1, -1]) {
           const mid = off([(seg[0][0] + seg[1][0]) / 2, (seg[0][1] + seg[1][1]) / 2], nrK[i], sd * (w / 2 + 0.06))
-          if (inPaved(mid)) continue
+          if (inPaved(mid) || onOtherRoad(mid, rid)) continue
           strip(M.concrete, seg, sd > 0 ? w / 2 : -w / 2 - 0.12, sd > 0 ? w / 2 + 0.12 : -w / 2, lift + 0.1)
-          strip(M.snowBank, seg, sd > 0 ? w / 2 + 0.2 : -w / 2 - 1.25, sd > 0 ? w / 2 + 1.25 : -w / 2 - 0.2, 0.55)
         }
       }
       // Dashed centre line on two-lane roads: 3 m dash, 6 m gap.
@@ -276,7 +302,7 @@ export function buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foa
       if (r.props.objektart === 9 || r.props.objektart === 10) {
         for (let d = 2; d + 3 < s[s.length - 1]; d += 9) {
           const a = at(pts, s, d), b = at(pts, s, d + 3)
-          if (inPaved(a.p) || inPaved(b.p)) continue
+          if (inPaved(a.p) || inPaved(b.p) || endD(d) < 8 || endD(d + 3) < 8 || onOtherRoad(a.p, rid, -0.5) || onOtherRoad(b.p, rid, -0.5)) continue
           const q = [off(a.p, a.n, -0.06), off(a.p, a.n, 0.06), off(b.p, b.n, 0.06), off(b.p, b.n, -0.06)].map(([e, n]) => L(e, n, ground(e, n) + lift + 0.015))
           tri(M.marking, q[0], q[2], q[1]); tri(M.marking, q[0], q[3], q[2])
         }
@@ -363,141 +389,97 @@ export function buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foa
   }
 
   setFar(true)
-  // ── Schwarze Lütschine: textured water between the traced edges, rapids, banks, boulders ──────
-  const riverPoly = []
-  {
-    const R = RIVER
-    const P = (i, d) => [R[i].p[0] + R[i].n[0] * d, R[i].p[1] + R[i].n[1] * d]
-    // Water level per section: the map ground across the water's middle 60 %, plus 0.2 m; smoothed
-    // over ±8 m and made to fall downstream (west) only.
-    let z = R.map((o, i) => {
-      const [d0, d1] = o.water, g = []
-      for (let k = 0; k <= 8; k++) { const q = P(i, d0 + (d1 - d0) * (0.2 + 0.6 * k / 8)); g.push(ground(...q)) }
-      g.sort((x, y) => x - y)
-      return g[g.length >> 1] + 0.2
-    })
-    for (let pass = 0; pass < 3; pass++) z = z.map((_, i) => { let t = 0, c = 0; for (let k = i - 4; k <= i + 4; k++) if (z[k] !== undefined) { t += z[k]; c++ } return t / c })
-    for (let i = R.length - 2; i >= 0; i--) z[i] = Math.min(z[i], z[i + 1]) // R runs west → east
-    const S = (i) => i / (R.length - 1)
-    // Water: 12 strips across, raised up to 0.22 m where the texture has white water (standing
-    // waves over the rocks), reaching 0.5 m under the banks so no gap shows.
-    const K = 12
-    const wpt = (i, k) => {
-      const d = R[i].water[0] - 0.5 + ((R[i].water[1] - R[i].water[0] + 1) * k) / K
-      const edge = Math.min(k, K - k) / (K / 2)
-      const [e, n] = P(i, d)
-      // Never below the map's own river bed (rocks in it would show through), except under the banks.
-      const g = ground(e, n) + 0.15, zz = g > z[i] && g < z[i] + 1.3 ? g : z[i]
-      return { p: L(e, n, zz + 0.16 * foamAt(S(i), k / K) * Math.min(1, edge * 2)), uv: [S(i), k / K] }
-    }
-    for (let i = 0; i < R.length - 1; i++) for (let k = 0; k < K; k++) {
-      const a = wpt(i, k), b = wpt(i, k + 1), c = wpt(i + 1, k + 1), d = wpt(i + 1, k)
-      triUv(M.water, a.p, c.p, b.p, a.uv, c.uv, b.uv, null, null, null, true); triUv(M.water, a.p, d.p, c.p, a.uv, d.uv, c.uv, null, null, null, true)
-    }
-    // Banks: rock armour from the water's edge to the traced top of the bank (at least 1.2 m), in
-    // four strips following the ground; a summer and a snow-covered texture (3 m per tile).
-    const uvW = (e, n) => [(e - 2644000) / 3, (n - 1163000) / 3]
-    for (const side of [0, 1]) {
-      const sg = side ? 1 : -1
-      const span = (j) => [R[j].water[side] - sg * 0.3, sg * Math.max(sg * R[j].bank[side], sg * R[j].water[side] + 1.2)]
-      const bpt = (j, k) => {
-        const [d0, d1] = span(j), [e, n] = P(j, d0 + ((d1 - d0) * k) / 4)
-        return { p: L(e, n, k === 0 ? z[j] + 0.08 : Math.max(ground(e, n) + 0.14, z[j] + 0.08)), uv: uvW(e, n) }
-      }
-      for (let i = 0; i < R.length - 1; i++) for (let k = 0; k < 4; k++) {
-        const a = bpt(i, k), b = bpt(i, k + 1), c = bpt(i + 1, k + 1), d = bpt(i + 1, k)
-        for (const m of [M.riprap, M.riprapSnow]) { triUv(m, a.p, c.p, b.p, a.uv, c.uv, b.uv); triUv(m, a.p, d.p, c.p, a.uv, d.uv, c.uv) }
-      }
-    }
-    for (let i = 0; i < R.length; i++) riverPoly.push(P(i, Math.min(R[i].bank[0], R[i].water[0] - 1.2) - 0.3))
-    for (let i = R.length - 1; i >= 0; i--) riverPoly.push(P(i, Math.max(R[i].bank[1], R[i].water[1] + 1.2) + 0.3))
-
-    // Boulders (near model only): irregular rocks from a subdivided icosahedron, flattened and
-    // jittered per rock, granite-textured; in winter a snow cap on their upward faces.
-    setFar(false)
-    let seed = 7
-    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
-    const ico = (() => {
-      const t = (1 + Math.sqrt(5)) / 2
-      let v = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]].map((p) => { const l = Math.hypot(...p); return p.map((x) => x / l) })
-      let f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]]
-      const cache = new Map(), mid = (a, b) => { const k = a < b ? a + '_' + b : b + '_' + a; if (!cache.has(k)) { const p = v[a].map((x, i) => (x + v[b][i]) / 2), l = Math.hypot(...p); v.push(p.map((x) => x / l)); cache.set(k, v.length - 1) } return cache.get(k) }
-      f = f.flatMap(([a, b, c]) => { const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a); return [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]] })
-      return { v, f }
-    })()
-    const boulder = (e, n, zb, r) => {
-      const a = rnd() * Math.PI, c = Math.cos(a), s2 = Math.sin(a), rx = r * (0.8 + rnd() * 0.5), ry = r * (0.6 + rnd() * 0.4), h = r * (0.45 + rnd() * 0.4)
-      const jit = ico.v.map(() => 0.78 + rnd() * 0.4)
-      const pts = ico.v.map(([x, y, zz], k) => {
-        const q = jit[k], X = x * rx * q, Y = y * ry * q, Z = Math.max(-0.35, zz) * h * q
-        return [e + c * X - s2 * Y, n + s2 * X + c * Y, zb + Z]
-      })
-      for (const [i, j, k] of ico.f) {
-        const A = pts[i], B = pts[j], C = pts[k]
-        tri(M.boulder, L(...A), L(...B), L(...C))
-        const nz = (B[0] - A[0]) * (C[1] - A[1]) - (B[1] - A[1]) * (C[0] - A[0]), la = Math.hypot(...[(B[1] - A[1]) * (C[2] - A[2]) - (B[2] - A[2]) * (C[1] - A[1]), (B[2] - A[2]) * (C[0] - A[0]) - (B[0] - A[0]) * (C[2] - A[2]), nz])
-        if (la > 0 && Math.abs(nz) / la > 0.6 && Math.min(A[2], B[2], C[2]) > zb) tri(M.snowBank, L(A[0], A[1], A[2] + 0.04), L(B[0], B[1], B[2] + 0.04), L(C[0], C[1], C[2] + 0.04))
-      }
-    }
-    for (let i = 0; i < R.length - 1; i++) {
-      for (const side of [0, 1]) {
-        if (rnd() < 0.4) continue
-        const sg = side ? 1 : -1, w = R[i].water[side], bk = R[i].bank[side]
-        const d = w + sg * (rnd() * 0.8 - 0.25) * Math.max(0.8, Math.abs(bk - w))
-        const [e, n] = P(i, d)
-        boulder(e, n, Math.max(z[i] - 0.15, ground(e, n) - 0.12), 0.3 + rnd() * 0.4)
-      }
-      if (i % 4 === 0 && rnd() < 0.65) {
-        const [d0, d1] = R[i].water, d = d0 + (d1 - d0) * (0.12 + rnd() * 0.76), [e, n] = P(i, d)
-        boulder(e, n, z[i] - 0.35, 0.4 + rnd() * 0.45)
-      }
-    }
-    setFar(true)
-  }
+  // ── Schwarze Lütschine: level water, stone banks with a straight top edge, a few real boulders ──
+  const river = buildRiver({ tri, triUv, triN, L, M, setFar, ground })
+  const riverPoly = river.riverPoly
 
   // ── Winter: a textured snow layer over the ground around the Terminal (near model only) ─────────
   // Everywhere within 60 m of the line from the Männlichen hall to the garage entrance, fading out
   // (vertex alpha) by 100 m; not on roads, paths, the railway and platform, paved areas, the river
-  // and its banks, or inside the Terminal and garage. Greyer near roads (plough spray).
+  // and its banks, or inside the Terminal and garage.
+  // Built on a 1 m grid from a signed distance to everything it must stay off, with the edges cut
+  // where that distance is zero (marching squares): edges follow the kerbs in straight lines instead
+  // of stepping. Along roads the snow rises into a low ploughed bank; it is greyer next to them.
   {
     setFar(false)
     const A = [2644395, 1163892], B = [2644655, 1163778], AB = [B[0] - A[0], B[1] - A[1]], ab2 = AB[0] ** 2 + AB[1] ** 2
     const distLine = ([e, n]) => { const t = Math.max(0, Math.min(1, ((e - A[0]) * AB[0] + (n - A[1]) * AB[1]) / ab2)); return Math.hypot(e - A[0] - t * AB[0], n - A[1] - t * AB[1]) }
     const segD = ([e, n], [a, b]) => { const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy || 1, t = Math.max(0, Math.min(1, ((e - a[0]) * dx + (n - a[1]) * dy) / l2)); return Math.hypot(e - a[0] - t * dx, n - a[1] - t * dy) }
     const near = clearSegs.filter(([a, b]) => Math.min(distLine(a), distLine(b)) < 130)
-    const feet = footprints.map((r) => r.map(([e, n]) => [e, n]))
-    const blocked = (p) => {
-      if (inPaved(p) || inPoly(riverPoly, p) || feet.some((r) => inPoly(r, p))) return true
-      for (const [a, b, hw] of near) if (segD(p, [a, b]) < hw) return true
-      return false
+    const polys = [...GF.paved, riverPoly, ...footprints.map((r) => r.map(([e, n]) => [e, n]))].map((r) => {
+      const es = r.map((p) => p[0]), ns = r.map((p) => p[1])
+      return { r, box: [Math.min(...es), Math.min(...ns), Math.max(...es), Math.max(...ns)] }
+    }).filter(({ box }) => distLine([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]) < 130 + Math.hypot(box[2] - box[0], box[3] - box[1]))
+    const LIM = 3 // distances beyond this don't matter
+    /** Signed distance (m) to the nearest place the snow must stay off (negative inside), and to roads. */
+    const sdf = (p) => {
+      let d = LIM, road = LIM
+      for (const [a, b, hw, isRoad] of near) {
+        const q = segD(p, [a, b]) - hw
+        if (q < d) d = q
+        if (isRoad && q < road) road = q
+      }
+      for (const { r, box } of polys) {
+        if (p[0] < box[0] - LIM || p[0] > box[2] + LIM || p[1] < box[1] - LIM || p[1] > box[3] + LIM) continue
+        let m = Infinity
+        for (let i = 0, j = r.length - 1; i < r.length; j = i++) m = Math.min(m, segD(p, [r[j], r[i]]))
+        const q = inPoly(r, p) ? -m : m
+        if (q < d) d = q
+      }
+      return [d, road]
     }
-    const roadDist = (p) => { let m = 99; for (const [a, b, hw, road] of near) if (road) m = Math.min(m, segD(p, [a, b]) - hw); return m }
-    const vtx = (e, n) => {
-      const al = Math.max(0, Math.min(1, (100 - distLine([e, n])) / 40)), rd = roadDist([e, n])
-      const dirt = rd < 4 ? 0.12 * (1 - rd / 4) : 0
-      return { p: L(e, n, ground(e, n) + 0.2), uv: [(e - 2644000) / 8, (n - 1163000) / 8], c: [1 - dirt, 1 - dirt * 1.1, 1 - dirt * 1.35, al] }
+    /** Snow depth above the ground for a signed distance: thin at the cut edge, a plough bank by roads. */
+    const depth = (d, road) => {
+      if (d <= 0) return 0.03
+      const sm = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
+      const byRoad = road - d < 0.05 // the nearest edge is a road
+      return 0.03 + 0.19 * sm(0, byRoad ? 0.3 : 0.5, d) + (byRoad ? 0.32 * Math.exp(-(((d - 0.55) / 0.4) ** 2)) : 0)
     }
-    const emit = (e0, n0, sz) => {
-      const v = [vtx(e0, n0), vtx(e0 + sz, n0), vtx(e0 + sz, n0 + sz), vtx(e0, n0 + sz)]
-      if (v.every((q) => q.c[3] <= 0)) return
-      triUv(M.groundSnow, v[0].p, v[1].p, v[2].p, v[0].uv, v[1].uv, v[2].uv, v[0].c, v[1].c, v[2].c)
-      triUv(M.groundSnow, v[0].p, v[2].p, v[3].p, v[0].uv, v[2].uv, v[3].uv, v[0].c, v[2].c, v[3].c)
+    // Grid: values at 1 m points, matching the ground samples.
+    const E0 = Math.ceil(Math.max(2644280, G.e0 + 1)), N0 = Math.ceil(Math.max(1163680, G.n0 + 1))
+    const E1 = Math.floor(Math.min(2644770, G.e0 + G.w - 3)), N1 = Math.floor(Math.min(1164000, G.n0 + G.h - 3))
+    const W = E1 - E0 + 1, H = N1 - N0 + 1
+    const SD = new Float32Array(W * H).fill(-1), RD = new Float32Array(W * H), Z = new Float32Array(W * H), AL = new Float32Array(W * H)
+    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+      const p = [E0 + i, N0 + j], k = j * W + i
+      const dl = distLine(p)
+      AL[k] = Math.max(0, Math.min(1, (100 - dl) / 40))
+      if (dl > 102) { Z[k] = ground(...p) + 0.03; continue }
+      const [d, road] = sdf(p)
+      SD[k] = d; RD[k] = road; Z[k] = ground(...p) + depth(d, road)
     }
-    const cell = (e0, n0, sz) => {
-      const probes = [[e0, n0], [e0 + sz, n0], [e0 + sz, n0 + sz], [e0, n0 + sz], [e0 + sz / 2, n0 + sz / 2]]
-      const bl = probes.map(blocked), nb = bl.filter(Boolean).length
-      if (nb === 5) return
-      if (nb === 0) return emit(e0, n0, sz)
-      if (sz <= 0.5) { if (!bl[4]) emit(e0, n0, sz); return }
-      const h = sz / 2
-      for (const [de, dn] of [[0, 0], [h, 0], [0, h], [h, h]]) cell(e0 + de, n0 + dn, h)
+    const nrmAt = (i, j) => {
+      const z = (a, b) => Z[Math.max(0, Math.min(H - 1, b)) * W + Math.max(0, Math.min(W - 1, a))]
+      const gx = (z(i + 1, j) - z(i - 1, j)) / 2, gy = (z(i, j + 1) - z(i, j - 1)) / 2, l = Math.hypot(gx, gy, 1)
+      return [-gx / l, -gy / l, 1 / l]
     }
-    let cells = 0
-    for (let e = 2644280; e < 2644770; e += 2) for (let n = 1163680; n < 1164000; n += 2) {
-      if (distLine([e + 1, n + 1]) > 101.5) continue
-      if (e < G.e0 + 1 || n < G.n0 + 1 || e > G.e0 + G.w - 3 || n > G.n0 + G.h - 3) continue
-      cell(e, n, 2); cells++
+    const vert = (i, j) => {
+      const k = j * W + i, e = E0 + i, n = N0 + j, rd = RD[k]
+      const dirt = rd < 4 ? 0.12 * (1 - Math.max(0, rd) / 4) : 0
+      return { p: L(e, n, Z[k]), n: nrmAt(i, j), uv: [(e - 2644000) / 8, (n - 1163000) / 8], c: [1 - dirt, 1 - dirt * 1.1, 1 - dirt * 1.35, AL[k]], s: SD[k] }
     }
+    const mix = (a, b) => {
+      const t = a.s / (a.s - b.s), m = (x, y) => x.map((v, q) => v + (y[q] - v) * t)
+      const nn = m(a.n, b.n), l = Math.hypot(...nn)
+      return { p: m(a.p, b.p), n: nn.map((v) => v / l), uv: m(a.uv, b.uv), c: m(a.c, b.c), s: 0 }
+    }
+    let tris = 0
+    for (let j = 0; j < H - 1; j++) for (let i = 0; i < W - 1; i++) {
+      const cs = [vert(i, j), vert(i + 1, j), vert(i + 1, j + 1), vert(i, j + 1)]
+      if (cs.every((v) => v.s <= 0) || cs.every((v) => v.c[3] <= 0)) continue
+      // The part of the cell where the snow lies, cut along the zero line.
+      const poly = []
+      for (let q = 0; q < 4; q++) {
+        const a = cs[q], b = cs[(q + 1) % 4]
+        if (a.s > 0) poly.push(a)
+        if ((a.s > 0) !== (b.s > 0)) poly.push(mix(a, b))
+      }
+      for (let q = 1; q < poly.length - 1; q++) {
+        const a = poly[0], b = poly[q], c = poly[q + 1]
+        triN(M.groundSnow, a.p, b.p, c.p, a.n, b.n, c.n, a.uv, b.uv, c.uv, a.c, b.c, c.c); tris++
+      }
+    }
+    console.log('snow:', tris, 'triangles')
     setFar(true)
   }
 
@@ -544,5 +526,5 @@ export function buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foa
     const c = (u, v, h) => L(tip[0] + u, tip[1] + v, z + h)
     box(M.light, [c(-0.3, -0.12, 5.86), c(0.3, -0.12, 5.86), c(0.3, 0.12, 5.86), c(-0.3, 0.12, 5.86), c(-0.3, -0.12, 5.96), c(0.3, -0.12, 5.96), c(0.3, 0.12, 5.96), c(-0.3, 0.12, 5.96)])
   }
-  return { lamps: lampSpots.length }
+  return { lamps: lampSpots.length, river }
 }

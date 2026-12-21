@@ -36,6 +36,7 @@ import {
   Viewer,
   WebMercatorTilingScheme,
   Material,
+  UniformType,
 } from 'cesium'
 import { LiftLayer } from './LiftLayer'
 import { RouteLayer } from './RouteLayer'
@@ -231,6 +232,52 @@ export class MapEngine {
   /** Where the Terminal stands (for the near/far switch) and whether the camera is close. */
   private terminalAt?: Cartesian3
   private terminalNear = false
+  /**
+   * The river at the Terminal moves: small waves drift downstream (west) and light streaks flow
+   * through the white water. Only the water material is touched: it is the one with roughness 0.137
+   * (scripts/terminal/build-model.mjs). Strongest close up, gone by 600 m so it never shimmers.
+   */
+  private waterShader = new CustomShader({
+    uniforms: { u_waterTime: { type: UniformType.FLOAT, value: 0 } },
+    fragmentShaderText: /* glsl */ `
+      float fw_hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float fw_noise(vec2 p) {
+        vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+        return mix(mix(fw_hash(i), fw_hash(i + vec2(1.0, 0.0)), u.x), mix(fw_hash(i + vec2(0.0, 1.0)), fw_hash(i + vec2(1.0, 1.0)), u.x), u.y);
+      }
+      // Wave height (m) at a point m metres along / across the river, at time t.
+      float fw_waves(vec2 m, float t) {
+        return 0.05 * fw_noise(vec2(m.x + t * 2.6, m.y) * vec2(0.8, 2.0))
+             + 0.025 * fw_noise(vec2(m.x + t * 1.9, m.y + 3.7) * vec2(2.1, 4.4))
+             + 0.012 * fw_noise(vec2(m.x + t * 3.3, m.y - 5.1) * vec2(5.3, 8.2));
+      }
+      void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
+        if (abs(material.roughness - 0.137) > 0.004) return;
+        vec2 uv = fsInput.attributes.texCoord_0;
+        vec3 pos = fsInput.attributes.positionEC;
+        // Tangent frame from screen derivatives: T along the river (u), B across it (v).
+        vec3 dpx = dFdx(pos), dpy = dFdy(pos);
+        vec2 dux = dFdx(uv), duy = dFdy(uv);
+        float det = dux.x * duy.y - dux.y * duy.x;
+        if (abs(det) < 1e-12) return;
+        vec3 T = normalize((dpx * duy.y - dpy * dux.y) / det);
+        vec3 B = normalize((dpy * dux.x - dpx * duy.x) / det);
+        vec3 N = normalize(material.normalEC);
+        float fade = 1.0 - smoothstep(150.0, 600.0, length(pos));
+        if (fade <= 0.0) return;
+        vec2 m = vec2(uv.x * 532.0, uv.y * 14.0);
+        float t = u_waterTime;
+        float h = fw_waves(m, t);
+        float gx = (fw_waves(m + vec2(0.08, 0.0), t) - h) / 0.08;
+        float gy = (fw_waves(m + vec2(0.0, 0.08), t) - h) / 0.08;
+        material.normalEC = normalize(N - (gx * T + gy * B) * 1.6 * fade);
+        // Streaks drifting through the white water (the texture's bright parts).
+        float foam = smoothstep(0.62, 0.85, dot(material.diffuse, vec3(0.33)));
+        float streak = fw_noise(vec2(m.x + t * 2.8, m.y * 3.0) * vec2(0.6, 1.0)) * 0.6 + fw_noise(vec2(m.x + t * 3.6, m.y * 6.0) * vec2(1.7, 1.0)) * 0.4;
+        material.diffuse *= mix(1.0, 0.86 + 0.24 * streak, foam * fade);
+      }
+    `,
+  })
   private terminalLoading = new Set<string>()
   private terminalSnowy = true
   private terminalClip?: ClippingPolygonCollection
@@ -530,10 +577,12 @@ export class MapEngine {
       const base = import.meta.env.BASE_URL + 'models/terminal/'
       const place = (await (await fetch(base + 'terminal.json')).json()) as {
         lon: number; lat: number; height: number; clip?: [number, number][][]; holeRects?: [number, number][][]
+        riverQuads?: [number, number][][]
       }
       // The live terrain shader cuts its own hole (Cesium's clipping does not combine with it).
       if (place.holeRects && !this.terrainShade.holes.length) {
         this.terrainShade.holes = place.holeRects
+        this.terrainShade.riverHoles = place.riverQuads ?? []
         this.applyGlobeMaterial()
       }
       // The terrain is cut out under the Terminal so it cannot show through its floors.
@@ -550,8 +599,10 @@ export class MapEngine {
         forwardAxis: Axis.X,
         shadows: ShadowMode.ENABLED,
         environmentMapOptions: NO_LIGHT_PROBE,
+        customShader: this.waterShader,
       })
       if (this.destroyed) return
+      model.readyEvent.addEventListener(() => this.syncTerminal())
       this.terminal[variant] = model
       if (!this.terminalAt) {
         this.terminalAt = Cartesian3.fromDegrees(place.lon, place.lat, place.height)
@@ -575,14 +626,24 @@ export class MapEngine {
     const season = this.terminalSnowy ? 'winter' : 'summer'
     const want: TerminalVariant = this.terminalNear ? season : `far-${season}`
     const alt: TerminalVariant = this.terminalNear ? `far-${season}` : season
-    const shown = this.terminal[want] ? want : this.terminal[alt] ? alt : undefined
+    const isReady = (k: TerminalVariant) => !!this.terminal[k]?.ready
+    // A model that is ready to draw comes first, so switching near/far never leaves a gap.
+    const shown = isReady(want) ? want : isReady(alt) ? alt : this.terminal[want] ? want : this.terminal[alt] ? alt : undefined
     for (const [k, m] of Object.entries(this.terminal)) if (m) m.show = this.buildingsOn && k === shown
     // Cesium's own clipping (other base maps) clashes with the live terrain material's textures.
     if (this.terminalClip) this.terminalClip.enabled = this.buildingsOn && !this.cliffUniforms
-    this.terrainShade.holeOn = this.buildingsOn && shown === season
+    // Cut the ground only once the model that fills the cut is drawn (it loads its textures first).
+    const ready = shown !== undefined && this.terminal[shown]!.ready
+    this.terrainShade.holeOn = this.buildingsOn && shown === season && ready
+    this.terrainShade.riverOn = this.buildingsOn && ready
     this.syncCliffs()
     if (!this.terminal[want]) void this.loadTerminal(want)
     this.viewer.scene.requestRender()
+  }
+
+  /** The river by the Terminal is close enough to see it move (the detailed model is showing). */
+  private get waterMoving() {
+    return this.terminalNear && this.buildingsOn && !!this.terminal[this.terminalSnowy ? 'winter' : 'summer']?.show
   }
 
   /** Near/far switch for the Terminal, with a margin so it does not flip back and forth. */
@@ -790,8 +851,11 @@ export class MapEngine {
     const request = () => {
       if (!this.destroyed) scene.requestRender()
     }
+    scene.preRender.addEventListener(() => {
+      if (this.waterMoving) this.waterShader.setUniform('u_waterTime', (performance.now() / 1000) % 2000)
+    })
     scene.postRender.addEventListener(() => {
-      if (this.lifts.models.animating) request()
+      if (this.lifts.models.animating || this.waterMoving) request()
     })
     // Every method call on the engine and the layers the UI talks to (lifts, routes, conditions)
     // may change what is drawn.

@@ -13,6 +13,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { eigerExpressDecal } from '../lib/signs.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const OUT = path.join(ROOT, 'public', 'models', 'lifts')
@@ -27,7 +28,7 @@ const OUT = path.join(ROOT, 'public', 'models', 'lifts')
 // Sizes: hx along the direction of travel (door faces), hz across (end faces), h body height,
 // hang = rope to roof. Monocable cabins (m10, f6) hang from a single grip on the haul rope.
 const CABINS = {
-  '3s': { file: 'gondola-3s.glb', hang: 3.85, h: 2.75, hx: 1.6, hz: 1.7, rc: 0.55, roofR: 0.42, botR: 0.32, sill: 0.93, band: 0.06,
+  '3s': { file: 'gondola-3s.glb', logo: true, hang: 3.85, h: 2.75, hx: 1.6, hz: 1.7, rc: 0.55, roofR: 0.42, botR: 0.32, sill: 0.93, band: 0.06,
     body: '#33383f', bodyRough: 0.41, frame: '#5f656d', trim: '#b9bfc6', accent: '#e5531f', glassTop: 0.1, roofBand: 0,
     endMullions: [0.33, 0.67], tiltRail: 1.12, door: [0.22, 0.78], doorTop: 1.05, cornerPost: true, vents: true,
     track: true, wallSeats: 8, centreSeats: 5, screens: true, poles: true, skiRacks: false },
@@ -67,16 +68,18 @@ const MATERIALS = [
   { name: 'accent', color: srgb(CFG.accent), metal: 0, rough: 0.6 }, // seat accents, Männlichen roof band
   { name: 'lining', color: srgb('#5a5f66'), metal: 0, rough: 0.8, double: true }, // ceiling lining
   { name: 'light', color: srgb('#fff4dd'), metal: 0, rough: 0.9, emissive: [1.0, 0.92, 0.78] }, // indirect light strip
+  // Lettering decal ("Eiger + Express" with the badges), white on transparent, alpha-masked.
+  { name: 'decal', color: [1, 1, 1], metal: 0, rough: 0.5, tex: 0, mask: true },
   { name: 'screen', color: srgb('#0d1b2a'), metal: 0, rough: 0.3, emissive: [0.08, 0.2, 0.35] }, // info screens
 ]
 const M = Object.fromEntries(MATERIALS.map((m, i) => [m.name, i]))
 
 // ── Mesh building ───────────────────────────────────────────────────────────────────────────
-const prims = MATERIALS.map(() => ({ pos: [], nrm: [], idx: [] }))
+const prims = MATERIALS.map(() => ({ pos: [], nrm: [], idx: [], uv: [] }))
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 const crs = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 const nrmz = (v) => { const l = Math.hypot(...v) || 1; return [v[0] / l, v[1] / l, v[2] / l] }
-function vtx(m, p, n) { const P = prims[m]; P.pos.push(...p); P.nrm.push(...n); return P.pos.length / 3 - 1 }
+function vtx(m, p, n, uv = [0, 0]) { const P = prims[m]; P.pos.push(...p); P.nrm.push(...n); P.uv.push(...uv); return P.pos.length / 3 - 1 }
 /** Flat-shaded quad (a b c d counter-clockwise seen from outside). */
 function quad(m, a, b, c, d) {
   const n = nrmz(crs(sub(b, a), sub(c, a)))
@@ -266,6 +269,31 @@ for (const tag of ['left', 'right']) {
 }
 // Lower body: two thin ventilation slots on each lettered face, like the photos.
 if (CFG.vents) for (const tag of ['front', 'back']) for (const y of [Y0 + 0.28, Y0 + 0.36]) rail(tag, 0.18, 0.82, y, 0.025, M.dark)
+// Eiger Express: "Eiger + Express" with the Jungfrau badges below the sill band on both lettered
+// faces, and smaller on the doors (cabin photos). A decal 2 cm off the body, following its bulge.
+if (CFG.logo) {
+  const ASPECT = 1760 / 256
+  const decal = (tag, yc, h, straight) => {
+    const w = h * ASPECT, fw = w / straight, f0 = 0.5 - fw / 2, NU = 12, NV = 2
+    const y0 = yc - h / 2
+    for (let i = 0; i < NU; i++) for (let j = 0; j < NV; j++) {
+      const fa = f0 + (fw * i) / NU, fb = f0 + (fw * (i + 1)) / NU, ya = y0 + (h * j) / NV, yb = y0 + (h * (j + 1)) / NV
+      const P = (ff, yy) => surf(tag, ff, yy, 0.02)
+      // Seen from outside the face, f runs right to left, so the image's u is 1 − (f − f0) / fw.
+      const U = (ff) => 1 - (ff - f0) / fw, Vv = (yy) => 1 - (yy - y0) / h
+      const a = P(fa, ya), b = P(fb, ya), c = P(fb, yb), d = P(fa, yb)
+      const n = nrmz(crs(sub(c, a), sub(b, a))) // outward (f runs counter-clockwise seen from above)
+      const ids = [[a, fa, ya], [b, fb, ya], [c, fb, yb], [d, fa, yb]].map(([p, ff, yy]) => vtx(M.decal, p, n, [U(ff), Vv(yy)]))
+      prims[M.decal].idx.push(ids[0], ids[1], ids[2], ids[0], ids[2], ids[3])
+    }
+  }
+  const rIn = Math.max(0.05, RC - inset(Y0 + 0.66) * 0.6), d0 = inset(Y0 + 0.66)
+  for (const tag of ['front', 'back']) decal(tag, Y0 + 0.66, 0.3, 2 * (HZ - d0 - rIn))
+  for (const tag of ['left', 'right']) decal(tag, Y0 + 0.7, 0.17, 2 * (HX - d0 - rIn))
+  // Underside: a grid of round studs (photo), as small dark-grey blocks.
+  const yb = Y0 - 0.012
+  for (let x = -HX + 0.45; x <= HX - 0.44; x += 0.42) for (let z = -HZ + 0.45; z <= HZ - 0.44; z += 0.42) box(M.frame, [x, yb, z], [0.09, 0.025, 0.09])
+}
 // First cabins: ski racks on the outside of both end faces (two uprights, three cross bars).
 if (CFG.skiRacks) for (const tag of ['front', 'back']) {
   const y0 = Y0 + 0.3, y1 = yGlass0 + 0.75
@@ -391,7 +419,12 @@ function writeGlb(file) {
     accessors.push({ bufferView: add(pos, 34962), componentType: 5126, count: pos.length / 3, type: 'VEC3', min, max })
     accessors.push({ bufferView: add(nrm, 34962), componentType: 5126, count: nrm.length / 3, type: 'VEC3' })
     accessors.push({ bufferView: add(idx, 34963), componentType: idx instanceof Uint16Array ? 5123 : 5125, count: idx.length, type: 'SCALAR' })
-    gltfPrims.push({ attributes: { POSITION: a0, NORMAL: a0 + 1 }, indices: a0 + 2, material: m })
+    const attributes = { POSITION: a0, NORMAL: a0 + 1 }
+    if (MATERIALS[m].tex !== undefined) {
+      attributes.TEXCOORD_0 = accessors.length
+      accessors.push({ bufferView: add(new Float32Array(P.uv), 34962), componentType: 5126, count: P.uv.length / 2, type: 'VEC2' })
+    }
+    gltfPrims.push({ attributes, indices: a0 + 2, material: m })
     tris += idx.length / 3
   })
   const gltf = {
@@ -400,12 +433,19 @@ function writeGlb(file) {
     meshes: [{ primitives: gltfPrims }],
     materials: MATERIALS.map((m) => ({
       name: m.name,
-      pbrMetallicRoughness: { baseColorFactor: [...m.color, m.alpha ?? 1], metallicFactor: m.metal, roughnessFactor: m.rough },
+      pbrMetallicRoughness: { baseColorFactor: [...m.color, m.alpha ?? 1], metallicFactor: m.metal, roughnessFactor: m.rough, ...(m.tex !== undefined ? { baseColorTexture: { index: m.tex } } : {}) },
       ...(m.alpha ? { alphaMode: 'BLEND' } : {}),
+      ...(m.mask ? { alphaMode: 'MASK', alphaCutoff: 0.5 } : {}),
       ...(m.emissive ? { emissiveFactor: m.emissive } : {}),
       ...(m.double ? { doubleSided: true } : {}),
     })),
     accessors, bufferViews: views, buffers: [{ byteLength: offset }],
+  }
+  if (TEXTURES.length) {
+    gltf.images = TEXTURES.map((b) => ({ bufferView: add(b, undefined), mimeType: 'image/png' }))
+    gltf.samplers = [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }]
+    gltf.textures = TEXTURES.map((_, k) => ({ sampler: 0, source: k }))
+    gltf.buffers[0].byteLength = offset
   }
   let json = Buffer.from(JSON.stringify(gltf)); json = Buffer.concat([json, Buffer.alloc((4 - (json.length % 4)) % 4, 0x20)])
   const bin = Buffer.concat(chunks)
@@ -414,6 +454,7 @@ function writeGlb(file) {
   fs.writeFileSync(file, Buffer.concat([head, ch(json, 0x4e4f534a), ch(bin, 0x004e4942)]))
   return tris
 }
+const TEXTURES = MATERIALS.some((m) => m.tex !== undefined && prims[M[m.name]].idx.length) ? [(await eigerExpressDecal()).png] : []
 const file = path.join(OUT, CFG.file)
 const tris = writeGlb(file)
 console.log(`${CFG.file} ${tris} triangles, ${(fs.statSync(file).size / 1024).toFixed(0)} KB`)

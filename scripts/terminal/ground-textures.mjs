@@ -159,25 +159,54 @@ export async function groundTextures() {
     return [v + lichen * 0.05, v + lichen * 0.07, v - lichen * 0.02]
   })
 
-  // ── Riprap: packed angular stones, 512 px per 3 m (about 30 cm stones); winter: snow between ──
-  const st = stones(5, 6) // about 50 cm stones
-  const ripCol = (x, y, winter) => {
-    const fx = x / 512, fy = y / 512, v = st(fx, fy)
-    const gap = 0.35 + 0.65 * smooth(0.03, 0.12, v.d2 - v.d1)
-    const shade = 1 - 0.35 * clamp(v.d1 * 0.9) + 0.18 * clamp(-(v.dx + v.dy) * 0.7) // lit from the north-west
-    const tone = 0.38 + 0.22 * v.id + 0.06 * (fbm(fx, fy, 16, 3) - 0.5)
-    const warm = (v.id * 7) % 1 > 0.6 ? 0.03 : 0
-    let c = [tone + warm, tone + warm * 0.6, tone - warm * 0.3].map((q) => q * shade * gap)
-    if (!winter) {
-      const grass = smooth(0.66, 0.78, fbm2(fx, fy, 4, 4)) * (1 - gap * 0.6)
-      return c.map((q, i) => q + ([0.33, 0.4, 0.22][i] - q) * grass)
-    }
-    const snow = clamp((1 - gap) * 1.5 + smooth(0.45, 0.62, fbm2(fx, fy, 4, 4)) + smooth(0.55, 0.0, v.dx + v.dy + 0.4) * 0.3)
-    const s = [0.9, 0.92, 0.96].map((q) => q * (0.94 + 0.06 * fbm(fx, fy, 32, 2)))
-    return c.map((q, i) => q + (s[i] - q) * snow)
+  // ── Riprap: large fitted stones, 1024 px per 4 m (6 × 6 stones a tile, about 65 cm each), with a
+  // matching relief (normal) map; winter: snow on the stones' tops and in the joints.
+  const RS = 1024, st = stones(5, 7), CELL = 4 / 7
+  const ripH = new Float32Array(RS * RS), ripV = new Array(RS * RS)
+  for (let y = 0; y < RS; y++) for (let x = 0; x < RS; x++) {
+    const fx = x / RS, fy = y / RS, v = st(fx, fy), k = y * RS + x
+    const edgeM = ((v.d2 - v.d1) / 2) * CELL // metres to the joint
+    const rise = smooth(0, 0.035, edgeM + 0.004 * (fbm(fx, fy, 64, 2) - 0.5)) // stones round off into narrow joints
+    const tilt = ((v.id * 13.7) % 1 - 0.5) * v.dx * 0.06 + ((v.id * 29.3) % 1 - 0.5) * v.dy * 0.06
+    ripH[k] = rise * (0.08 - 0.05 * v.d1 * v.d1) + tilt + 0.02 * (fbm(fx, fy, 32, 3) - 0.5) // metres
+    ripV[k] = { id: v.id, rise, dx: v.dx, dy: v.dy }
   }
-  const riprap = paint(512, 512, (x, y) => ripCol(x, y, false))
-  const riprapSnow = paint(512, 512, (x, y) => ripCol(x, y, true))
+  const ripCol = (x, y, winter) => {
+    const k = y * RS + x, v = ripV[k], fx = x / RS, fy = y / RS
+    const gap = 0.45 + 0.55 * v.rise
+    // Light from the north-west on the stone's own slope (from the height map).
+    const hx = (ripH[y * RS + ((x + 1) % RS)] - ripH[y * RS + ((x + RS - 1) % RS)]) / (2 * 4 / RS)
+    const hy = (ripH[((y + 1) % RS) * RS + x] - ripH[((y + RS - 1) % RS) * RS + x]) / (2 * 4 / RS)
+    const shade = clamp(1 + 0.35 * (-hx + hy) * 0.7, 0.7, 1.2)
+    // Granite and gneiss: grey to warm brown-grey per stone, mottled within it.
+    const tone = 0.36 + 0.24 * v.id + 0.1 * (fbm(fx, fy, 16, 4) - 0.5)
+    const warm = (v.id * 7) % 1 > 0.55 ? 0.045 : (v.id * 7) % 1 < 0.2 ? -0.025 : 0.01
+    const grain = 0.03 * (fbm2(fx, fy, 64, 2) - 0.5)
+    let c = [tone + warm + grain, tone + warm * 0.6 + grain, tone - warm * 0.3 + grain].map((q) => q * shade * gap)
+    if (!winter) {
+      const moss = smooth(0.7, 0.8, fbm2(fx, fy, 4, 4)) * (1 - v.rise) * 0.6
+      return c.map((q, i) => q + ([0.3, 0.36, 0.2][i] - q) * moss)
+    }
+    const up = clamp(0.6 - hx * 0.5 + hy * 1.2) // snow sits on the upper faces of the stones
+    const snow = clamp((1 - v.rise) * 1.2 + smooth(0.42, 0.6, fbm2(fx, fy, 4, 4)) * 0.8 + up * 0.35 - 0.15)
+    const sn = [0.9, 0.92, 0.96].map((q) => q * (0.94 + 0.06 * fbm(fx, fy, 32, 2)))
+    return c.map((q, i) => q + (sn[i] - q) * snow)
+  }
+  const riprap = paint(RS, RS, (x, y) => ripCol(x, y, false))
+  const riprapSnow = paint(RS, RS, (x, y) => ripCol(x, y, true))
+  const normalMap = (H, size, metres, strength) => paint(size, size, (x, y) => {
+    const px = metres / size
+    const hx = (H[y * size + ((x + 1) % size)] - H[y * size + ((x + size - 1) % size)]) / (2 * px)
+    const hy = (H[((y + 1) % size) * size + x] - H[((y + size - 1) % size) * size + x]) / (2 * px)
+    // Tangent space: +x along U, +y along V (image rows run down, V up the slope).
+    const nx = -hx * strength, ny = hy * strength, l = Math.hypot(nx, ny, 1)
+    return [(nx / l) * 0.5 + 0.5, (ny / l) * 0.5 + 0.5, (1 / l) * 0.5 + 0.5]
+  })
+  const riprapNormal = normalMap(ripH, RS, 4, 1)
+  // Boulders: gentle granite relief, 256 px per 1.5 m.
+  const rockH = new Float32Array(256 * 256)
+  for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) rockH[y * 256 + x] = 0.02 * fbm(x / 256, y / 256, 8, 5) + 0.004 * fbm2(x / 256, y / 256, 64, 2)
+  const rockNormal = normalMap(rockH, 256, 1.5, 1)
 
   // ── Ground snow: soft drifts, wind ripples and a little sparkle, 512 px per 8 m ──
   const sparkle = mulberry(77)
@@ -196,7 +225,8 @@ export async function groundTextures() {
     foamAt,
     images: {
       rock: await jpeg(rock, 256, 256), river: await jpeg(river, W, H, 82),
-      riprap: await jpeg(riprap, 512, 512), riprapSnow: await jpeg(riprapSnow, 512, 512), snow: await jpeg(snow, 512, 512, 88),
+      riprap: await jpeg(riprap, RS, RS, 82), riprapSnow: await jpeg(riprapSnow, RS, RS, 82), snow: await jpeg(snow, 512, 512, 88),
+      riprapNormal: await jpeg(riprapNormal, RS, RS, 90), rockNormal: await jpeg(rockNormal, 256, 256, 90),
     },
   }
 }
