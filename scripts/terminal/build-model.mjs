@@ -11,6 +11,9 @@ import earcut from 'earcut'
 import sharp from 'sharp'
 import { toWGS84 } from '../relief/common.mjs'
 import { buildSurroundings, ground } from './surroundings.mjs'
+import { groundTextures } from './ground-textures.mjs'
+
+const groundTex = await groundTextures()
 
 const OUT = 'public/models/terminal'
 const { buildings } = JSON.parse(fs.readFileSync('data/terminal/buildings.json'))
@@ -43,8 +46,15 @@ const MATERIALS = [
   { name: 'path', color: [0.5, 0.48, 0.44], rough: 0.95, metal: 0, winterColor: [0.82, 0.84, 0.87] }, // footpaths: snowed over in winter
   { name: 'ballast', color: [0.4, 0.38, 0.35], rough: 1, metal: 0 },
   { name: 'canopy', color: [0.62, 0.63, 0.64], rough: 0.6, metal: 0.3, winterColor: [0.9, 0.92, 0.95] },
-  { name: 'water', color: [0.24, 0.42, 0.45], rough: 0.12, metal: 0.1, alpha: 0.85 },
+  { name: 'water', color: [1, 1, 1], rough: 0.32, metal: 0, alpha: 0.95 }, // river texture (ground-textures.mjs)
   { name: 'snowBank', color: [0.9, 0.92, 0.95], rough: 0.9, metal: 0, winterOnly: true },
+  // Ground pass (aerial photo traces: data/terminal/ground-features.json, river.json)
+  { name: 'yellowMarking', color: [0.9, 0.72, 0.12], rough: 0.7, metal: 0 },
+  { name: 'riprap', color: [1, 1, 1], rough: 1, metal: 0, summerOnly: true }, // rock-armoured banks (textured)
+  { name: 'riprapSnow', color: [1, 1, 1], rough: 0.9, metal: 0, winterOnly: true }, // the same banks under snow
+  { name: 'boulder', color: [1, 1, 1], rough: 1, metal: 0 }, // granite texture
+  { name: 'groundSnow', color: [1, 1, 1], rough: 0.85, metal: 0, alpha: 1, winterOnly: true }, // textured snow, fades out by vertex alpha
+  { name: 'barrierRed', color: [0.78, 0.1, 0.1], rough: 0.5, metal: 0 },
   // High-detail pass (measured sheet, data/terminal/measure)
   { name: 'paleTimber', color: [0.86, 0.84, 0.79], rough: 0.85, metal: 0 }, // battens painted pale above the lobby
   { name: 'fascia', color: [0.68, 0.69, 0.7], rough: 0.45, metal: 0.4 }, // roof edge
@@ -70,10 +80,10 @@ function local([e, n, z]) {
 
 // ── Geometry collection per material ─────────────────────────────────────────────────────
 
-const parts = MATERIALS.map(() => ({ pos: [], nrm: [], uv: [] }))
+const parts = MATERIALS.map(() => ({ pos: [], nrm: [], uv: [], col: [] }))
 /** The light far-away model gets every triangle drawn while `far` is on (no interior or small detail). */
 let far = true
-const farParts = MATERIALS.map(() => ({ pos: [], nrm: [], uv: [] }))
+const farParts = MATERIALS.map(() => ({ pos: [], nrm: [], uv: [], col: [] }))
 const setFar = (v) => { far = v }
 /** Texture coordinates for a material's triangles, when set (a function of local position). */
 let uvOf = null
@@ -81,8 +91,8 @@ let uvOf = null
  * Stage 6: materials with a texture get box-mapped UVs from their position (metres / scale):
  * U across a face, V up it, so wood grain runs up the battens. Index = texture in the GLB.
  */
-const TEXTURED = { hallRoof: 0, timber: 1, paleTimber: 1, darkTimber: 1, weatheredTimber: 2, concrete: 3 }
-const TEX_SCALE = { 1: [0.6, 3.0], 2: [0.6, 3.0], 3: [2.4, 1.2] }
+const TEXTURED = { hallRoof: 0, timber: 1, paleTimber: 1, darkTimber: 1, weatheredTimber: 2, concrete: 3, boulder: 4, water: 5, riprap: 6, riprapSnow: 7, groundSnow: 8 }
+const TEX_SCALE = { 1: [0.6, 3.0], 2: [0.6, 3.0], 3: [2.4, 1.2], 4: [1.5, 1.5] } // 5–8 get explicit UVs (triUv)
 function tri(mat, a, b, c) {
   const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
   let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
@@ -98,6 +108,20 @@ function tri(mat, a, b, c) {
         const ax = Math.abs(n[0]), ay = Math.abs(n[1]), az = Math.abs(n[2])
         p.uv.push(...(az >= ax && az >= ay ? [q[0] / su, q[1] / su] : ax >= ay ? [q[1] / su, q[2] / sv] : [q[0] / su, q[2] / sv]))
       }
+    }
+  }
+}
+/** A triangle with explicit texture coordinates (and, optionally, RGBA vertex colours). */
+function triUv(mat, a, b, c, ua, ub, uc, ca, cb, cc, up = false) {
+  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+  let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+  const l = Math.hypot(...n)
+  if (l < 1e-9) return
+  n = up ? [0, 0, 1] : n.map((x) => x / l) // `up`: shade as level (water)
+  for (const p of far ? [parts[mat], farParts[mat]] : [parts[mat]]) {
+    for (const [q, t, k] of [[a, ua, ca], [b, ub, cb], [c, uc, cc]]) {
+      p.pos.push(q[0], q[2], -q[1]); p.nrm.push(n[0], n[2], -n[1]); p.uv.push(t[0], t[1])
+      if (k) p.col.push(...k)
     }
   }
 }
@@ -308,6 +332,13 @@ const BAYS = [
   return { ...b, c0, dir: [(c1[0] - c0[0]) / len, (c1[1] - c0[1]) / len], at: b.line === eigerLine ? gantryLv : c1 }
 })
 
+// Garage frame (plan.parkingGarage.roof): u along it to the east, the entrance at its east end.
+const GARAGE_R = plan.parkingGarage.roof
+const GARAGE_U = [Math.sin(rad(GARAGE_R.bearingDeg)), Math.cos(rad(GARAGE_R.bearingDeg))]
+const garageU = (p) => (p[0] - GARAGE_R.centreLV95[0]) * GARAGE_U[0] + (p[1] - GARAGE_R.centreLV95[1]) * GARAGE_U[1]
+const ENTRY_U0 = 41 // the entrance's west end, 24 m from the north-east corner (aerial photo, photo m6)
+const GARAGE_BASE_TOP = 943.5 // top of the street-side base wall and of the entrance (photo m6)
+
 function wallPieces(building, ring) {
   const n = wallNormal(ring)
   const facing = n ? ((Math.atan2(n[0], n[1]) * 180) / Math.PI + 360) % 360 : 0
@@ -315,6 +346,18 @@ function wallPieces(building, ring) {
   const e = ring.reduce((s, p) => s + p[0], 0) / ring.length, nn = ring.reduce((s, p) => s + p[1], 0) / ring.length
   const W = n && wallFrame(ring, n)
   if (building === GARAGE) {
+    // Street side (photo m6): a concrete base wall to the first deck, the screen above, and the
+    // entrance (two bays) at the east end, left open.
+    if (n && Math.abs(((facing - (RIVER_FACING - 180) + 540) % 360) - 180) < 45) {
+      const [base, upper] = splitAt(ring, GARAGE_BASE_TOP)
+      const out = [[upper, M.shadow, 'screen']]
+      if (base) {
+        const [west, east] = splitBy(base, garageU, ENTRY_U0)
+        out.push([west, M.concrete, null])
+        if (east) out.push([splitAt(east, 939.6)[0], M.concrete, null])
+      }
+      return out
+    }
     const [lo, hi] = bands(ring, [940])
     return [[lo, towardRiver ? M.shadow : M.concrete, towardRiver && 'screen'], [hi, M.shadow, 'screen']]
   }
@@ -441,6 +484,11 @@ for (const id of [TERMINAL, GARAGE]) {
     if (s.type === 'ground') continue
     let ring = s.ring
     if (ring.length > 3 && ring[0].every((v, i) => Math.abs(v - ring.at(-1)[i]) < 1e-6)) ring = ring.slice(0, -1)
+    // The low strip along the garage's street side stops where the entrance starts.
+    if (id === GARAGE && Math.max(...ring.map((p) => p[2])) < 942.5) {
+      ring = splitBy(ring, garageU, ENTRY_U0 - 0.3)[0]
+      if (!ring) continue
+    }
     if (s.type === 'roof') {
       const mat = roofMaterial(id, ring)
       if (mat === M.hallRoof) uvOf = seamUv(ring)
@@ -867,7 +915,8 @@ const eigerRect = () => plan.terminal.eigerExpressHall
   console.log('ski run', U0 - U1, 'm with fences')
 }
 
-const sur = buildSurroundings({ tri, box, beam, local, M, setFar })
+const footprints = [TERMINAL, GARAGE].flatMap((id) => byId(id).surfaces.filter((s) => s.type === 'ground').map((s) => s.ring.map(([e, n]) => [e, n])))
+const sur = buildSurroundings({ tri, triUv, box, beam, local, M, setFar, foamAt: groundTex.foamAt, footprints })
 far = true
 console.log('surroundings:', sur.lamps, 'lamps')
 
@@ -904,7 +953,8 @@ const concrete = (x, y) => {
   const edge = x < 1 || y < 1 ? -0.1 : 0 // formwork joints (one panel per tile)
   return 0.94 + cloud + (colJitter[(x * 7 + y * 13) % 128] - 0.5) * 0.05 + edge
 }
-const TEXTURE_PNGS = [png, await greyTexture(128, wood(true)), await greyTexture(128, wood(false)), await greyTexture(128, concrete)]
+const TEXTURE_PNGS = [png, await greyTexture(128, wood(true)), await greyTexture(128, wood(false)), await greyTexture(128, concrete),
+  groundTex.images.rock, groundTex.images.river, groundTex.images.riprap, groundTex.images.riprapSnow, groundTex.images.snow]
 
 /** Buffers, accessors and primitives for one set of parts. */
 function assemble(src) {
@@ -926,6 +976,7 @@ src.forEach((p, i) => {
   for (let k = 0; k < P.length; k++) { min[k % 3] = Math.min(min[k % 3], P[k]); max[k % 3] = Math.max(max[k % 3], P[k]) }
   const attributes = { POSITION: add(P, 'VEC3', n, { min, max }), NORMAL: add(new Float32Array(p.nrm), 'VEC3', n) }
   if (p.uv.length) attributes.TEXCOORD_0 = add(new Float32Array(p.uv), 'VEC2', n)
+  if (p.col.length) attributes.COLOR_0 = add(new Float32Array(p.col), 'VEC4', n)
   prims.push({ attributes, material: i })
   nTri += n / 3
 })
@@ -944,7 +995,7 @@ function writeGlb(file, winter, { chunks, views, accessors, prims, offset, pngVi
   const gltf = {
     asset: { version: '2.0', generator: 'firn terminal (stage 3 facade detail)' },
     scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: 'Grindelwald Terminal' }],
-    meshes: [{ primitives: prims.filter((p) => winter || !MATERIALS[p.material].winterOnly) }],
+    meshes: [{ primitives: prims.filter((p) => (winter || !MATERIALS[p.material].winterOnly) && !(winter && MATERIALS[p.material].summerOnly)) }],
     materials: MATERIALS.map((m, i) => ({
       name: m.name, doubleSided: true,
       ...(m.alpha ? { alphaMode: 'BLEND' } : {}),
@@ -956,10 +1007,10 @@ function writeGlb(file, winter, { chunks, views, accessors, prims, offset, pngVi
         : i === M.hallRoof
           ? { baseColorTexture: { index: 0 }, metallicFactor: m.metal, roughnessFactor: m.rough }
           : TEXTURED[m.name] > 0
-            ? { baseColorFactor: [...(winter && m.winterColor ? m.winterColor : m.color), 1], baseColorTexture: { index: TEXTURED[m.name] }, metallicFactor: m.metal, roughnessFactor: m.rough }
+            ? { baseColorFactor: [...(winter && m.winterColor ? m.winterColor : m.color), m.alpha ?? 1], baseColorTexture: { index: TEXTURED[m.name] }, metallicFactor: m.metal, roughnessFactor: m.rough }
             : { baseColorFactor: [...m.color, m.alpha ?? 1], metallicFactor: m.metal, roughnessFactor: m.rough },
     })),
-    images: TEXTURE_PNGS.map((_, k) => ({ bufferView: pngView + k, mimeType: 'image/png' })),
+    images: TEXTURE_PNGS.map((b, k) => ({ bufferView: pngView + k, mimeType: b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg' : 'image/png' })),
     samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 }],
     textures: TEXTURE_PNGS.map((_, k) => ({ sampler: 0, source: k })),
     accessors, bufferViews: views, buffers: [{ byteLength: offset }],
@@ -1000,6 +1051,12 @@ const clip = floorRings.map((r) => r.map(([e, n]) => { const g = toWGS84(e, n); 
 // Where the live terrain shader cuts the ground away: the two halls and the walkway, just inside
 // their walls, as corner lists (lon, lat). Rectangles, not a texture: the globe has no spare
 // texture unit for one more image.
-const holeRects = halls.map((r) => rectRing(r, 0.3, 0).map(([e, n]) => { const g = toWGS84(e, n); return [+g.lon.toFixed(8), +g.lat.toFixed(8)] }))
+const entranceHole = { centreLV95: [0, 0], length: 24.4, width: 15, bearingDeg: GARAGE_R.bearingDeg }
+{
+  const V = [-GARAGE_U[1], GARAGE_U[0]] // left of the bearing = the street (north) side
+  const uc = (ENTRY_U0 + 64.8) / 2, vc = GARAGE_R.width / 2 - 7
+  entranceHole.centreLV95 = [GARAGE_R.centreLV95[0] + GARAGE_U[0] * uc + V[0] * vc, GARAGE_R.centreLV95[1] + GARAGE_U[1] * uc + V[1] * vc]
+}
+const holeRects = [...halls, entranceHole].map((r) => rectRing(r, 0.3, 0).map(([e, n]) => { const g = toWGS84(e, n); return [+g.lon.toFixed(8), +g.lat.toFixed(8)] }))
 fs.writeFileSync(`${OUT}/terminal.json`, JSON.stringify({ lon: C.lon, lat: C.lat, height: H0, buildings: [TERMINAL, GARAGE], clip, holeRects }))
 console.log('triangles: near', near.nTri, 'far', farAsm.nTri)
