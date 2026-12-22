@@ -24,7 +24,8 @@
     "buildings:tiles": "node scripts/buildings/build-tiles.mjs",
     "relief:village": "node scripts/relief/village.mjs zones && node scripts/relief/village.mjs fetch && node scripts/relief/village.mjs bake",
     "models:cabins": "node scripts/lifts/build-atria.mjs",
-    "phone:pack": "node scripts/phone/build-pack.mjs"
+    "phone:pack": "node --max-old-space-size=8000 scripts/phone/build-pack.mjs",
+    "phone:test": "node scripts/phone/test-follow.ts && node scripts/phone/test-recorder.ts"
   },
   "dependencies": {
     "@fontsource-variable/ibm-plex-sans": "^5.3.1",

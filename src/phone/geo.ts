@@ -1,4 +1,4 @@
-import type { Point3 } from './pack'
+import type { Point3 } from './pack.ts'
 
 const RAD = Math.PI / 180
 

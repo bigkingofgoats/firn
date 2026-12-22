@@ -4,7 +4,8 @@ import { type ExpressionSpecification, type GeoJSONSource, type StyleSpecificati
 import workerCode from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw'
 import { LIFT_KINDS } from '../map/lifts'
 import { circle } from './geo'
-import type { Pack, TileKind } from './pack'
+import type { Pack, Point3, TileKind } from './pack'
+import { pieces, type TrackPoint } from './recorder'
 
 // Built in rather than loaded from its own address: browsers look for worker files with the service
 // worker of that address, not the phone app's, so without a connection it would be missing.
@@ -14,6 +15,8 @@ export interface Fix {
   lon: number
   lat: number
   accuracy: number
+  /** When the position was measured, milliseconds. */
+  time: number
 }
 
 const SANS = 'IBM Plex Sans Variable'
@@ -21,6 +24,7 @@ const SERIF = 'Firn Serif'
 const DARK = '#0b0f14'
 const ROUTE = '#2fe0ff'
 const SELECTED = '#ffb347'
+const TRACK = '#ff4fa3'
 const PITCH_3D = 62
 
 let active: Pack | null = null
@@ -65,6 +69,8 @@ function styleFor(pack: Pack): StyleSpecification {
         data: fc(names.map((n) => feature({ type: 'Point', coordinates: [n.lon, n.lat] }, { kind: n.kind, name: n.name.split(' / ')[0], ele: n.ele ?? '', tier: n.tier }))),
       },
       accuracy: { type: 'geojson', data: fc([]) },
+      track: { type: 'geojson', data: fc([]) },
+      guide: { type: 'geojson', data: fc([]) },
     },
     sky: { 'sky-color': '#16283a', 'horizon-color': '#2a4058', 'fog-color': '#16222f', 'sky-horizon-blend': 0.7, 'horizon-fog-blend': 0.6, 'fog-ground-blend': 0.75 },
     layers: [
@@ -78,6 +84,10 @@ function styleFor(pack: Pack): StyleSpecification {
       { id: 'routes', type: 'line', source: 'routes', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': ROUTE, 'line-width': byZoom(11, 2, 15, 5) } },
       { id: 'selected-casing', type: 'line', source: 'routes', filter: ['==', ['get', 'id'], ''], layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': DARK, 'line-width': byZoom(11, 7, 15, 13) } },
       { id: 'selected', type: 'line', source: 'routes', filter: ['==', ['get', 'id'], ''], layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': SELECTED, 'line-width': byZoom(11, 4, 15, 8) } },
+      { id: 'guide-casing', type: 'line', source: 'guide', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': DARK, 'line-width': byZoom(11, 7, 15, 13) } },
+      { id: 'guide', type: 'line', source: 'guide', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': SELECTED, 'line-width': byZoom(11, 4, 15, 8) } },
+      { id: 'track-casing', type: 'line', source: 'track', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': '#ffffff', 'line-width': byZoom(11, 4, 15, 6.5) } },
+      { id: 'track', type: 'line', source: 'track', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': TRACK, 'line-width': byZoom(11, 2.4, 15, 4) } },
       {
         id: 'lift-names', type: 'symbol', source: 'lifts', minzoom: 13,
         layout: { 'symbol-placement': 'line-center', 'text-field': ['get', 'name'], 'text-font': [SANS], 'text-size': 12, 'text-offset': [0, -0.9] },
@@ -188,12 +198,30 @@ export class PhoneMap {
     this.map.setPaintProperty('routes', 'line-opacity', id ? 0.45 : 1)
     const route = this.pack.index.data.routes.find((r) => r.id === id)
     if (!route) return
+    this.fit(route.lines.flat(), bottomSpace)
+  }
+
+  private fit(points: (readonly number[])[], bottomSpace: number) {
     const box = new maplibregl.LngLatBounds()
-    for (const [lon, lat] of route.lines.flat()) box.extend([lon, lat])
+    for (const [lon, lat] of points) box.extend([lon, lat])
     this.map.fitBounds(box, { padding: { top: 90, left: 40, right: 84, bottom: bottomSpace + 40 }, maxZoom: 15, pitch: this.map.getPitch(), bearing: this.map.getBearing(), duration: 700 })
   }
 
-  setPosition(fix: Fix | null, follow: boolean) {
+  /** The route line being followed; the other routes step back. */
+  guide(line: Point3[] | null) {
+    this.map.getSource<GeoJSONSource>('guide')?.setData(fc(line ? [feature({ type: 'LineString', coordinates: line.map(([lon, lat]) => [lon, lat]) })] : []))
+    if (line) this.map.setPaintProperty('routes', 'line-opacity', 0.45)
+    // The other parts of the selected route.
+    this.map.setPaintProperty('selected', 'line-opacity', line ? 0.4 : 1)
+  }
+
+  track(points: TrackPoint[], show = false, bottomSpace = 0) {
+    const lines = pieces(points).filter((p) => p.length > 1).map((p) => p.map(({ lon, lat }): [number, number] => [lon, lat]))
+    this.map.getSource<GeoJSONSource>('track')?.setData(fc(lines.map((coordinates) => feature({ type: 'LineString', coordinates }))))
+    if (show && lines.length) this.fit(lines.flat(), bottomSpace)
+  }
+
+  setPosition(fix: Fix | null, follow: boolean, bottomSpace: number) {
     const source = this.map.getSource<GeoJSONSource>('accuracy')
     if (!fix) {
       this.marker.remove()
@@ -203,7 +231,8 @@ export class PhoneMap {
     const at: [number, number] = [fix.lon, fix.lat]
     this.marker.setLngLat(at).addTo(this.map)
     source?.setData(fc([feature({ type: 'Polygon', coordinates: [circle(at, fix.accuracy)] })]))
-    if (follow) this.map.easeTo({ center: at, zoom: Math.max(this.map.getZoom(), 14.5), duration: 600 })
+    // In the middle of the part of the map that the panel leaves free.
+    if (follow) this.map.easeTo({ center: at, offset: [0, -bottomSpace / 2], zoom: Math.max(this.map.getZoom(), 14.5), duration: 600 })
   }
 
   setHeading(deg: number | null) {

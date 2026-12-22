@@ -11,7 +11,7 @@ export function usePosition(active: boolean): GpsState {
     if (!navigator.geolocation) return setState({ status: 'unavailable', fix: null })
     setState({ status: 'searching', fix: null })
     const id = navigator.geolocation.watchPosition(
-      ({ coords }) => setState({ status: 'on', fix: { lon: coords.longitude, lat: coords.latitude, accuracy: coords.accuracy } }),
+      ({ coords, timestamp }) => setState({ status: 'on', fix: { lon: coords.longitude, lat: coords.latitude, accuracy: coords.accuracy, time: timestamp } }),
       // Without a signal the last position would look current, so it is taken away.
       (err) => setState({ status: err.code === err.PERMISSION_DENIED ? 'denied' : 'searching', fix: null }),
       { enableHighAccuracy: true, maximumAge: 2000, timeout: 30_000 },
